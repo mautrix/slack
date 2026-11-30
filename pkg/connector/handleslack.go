@@ -17,6 +17,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"runtime/debug"
@@ -253,9 +254,10 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 	case *slack.MessageEvent:
 		if evt.IsEphemeral {
 			zerolog.Ctx(ctx).Debug().
+				Str("channel_id", evt.Channel).
 				Str("message_ts", evt.Timestamp).
-				Str("user_id", evt.User).
-				Str("bot_id", evt.BotID).
+				Str("message_sender", cmp.Or(evt.User, evt.BotID)).
+				Str("subtype", evt.SubType).
 				Msg("Ignoring ephemeral message")
 			return nil, nil
 		}
