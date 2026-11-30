@@ -29,6 +29,7 @@ import (
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
 	"go.mau.fi/util/exerrors"
+	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -667,8 +668,9 @@ func (s *SlackClient) wrapChannelUpdateResync(meta simplevent.EventMeta) *simple
 	getChatInfo := resync.GetChatInfoFunc
 	resync.GetChatInfoFunc = func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 		info, err := getChatInfo(ctx, portal)
-		if info != nil && info.Members != nil && info.Members.PowerLevels != nil {
+		if info != nil && info.Members != nil && info.Members.PowerLevels != nil && ptr.Val(info.Members.PowerLevels.EventsDefault) != 0 {
 			info.Members.PowerLevels.EventsDefault = nil
+			delete(info.Members.PowerLevels.Events, event.StateTopic)
 		}
 		return info, err
 	}
