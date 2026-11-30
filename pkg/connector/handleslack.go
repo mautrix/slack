@@ -375,7 +375,7 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 	case *slack.ChannelUpdateEvent:
 		s.invalidateChatInfoCache(evt.Channel)
 		meta, metaErr = s.makeEventMeta(ctx, evt.Channel, nil, "", evt.Timestamp)
-		wrapped = s.wrapChatResync(meta, "", nil, true)
+		wrapped = s.wrapChannelUpdateResync(meta)
 
 	case *slack.StarAddedEvent:
 		if !isConversationStarItem(evt.Item) || !s.starredChannels.Add(evt.Item.Channel) {
@@ -660,6 +660,19 @@ func (s *SlackClient) wrapChatResync(meta simplevent.EventMeta, latestMessage st
 			return latestBridgedID < latestMessage, nil
 		},
 	}
+}
+
+func (s *SlackClient) wrapChannelUpdateResync(meta simplevent.EventMeta) *simplevent.ChatResync {
+	resync := s.wrapChatResync(meta, "", nil, true)
+	getChatInfo := resync.GetChatInfoFunc
+	resync.GetChatInfoFunc = func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+		info, err := getChatInfo(ctx, portal)
+		if info != nil && info.Members != nil && info.Members.PowerLevels != nil {
+			info.Members.PowerLevels.EventsDefault = nil
+		}
+		return info, err
+	}
+	return resync
 }
 
 // Slack replaces a deleted message that has thread replies with a Slackbot
