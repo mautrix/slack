@@ -251,6 +251,14 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 	var wrapped bridgev2.RemoteEvent
 	switch evt := rawEvt.(type) {
 	case *slack.MessageEvent:
+		if evt.IsEphemeral {
+			zerolog.Ctx(ctx).Debug().
+				Str("message_ts", evt.Timestamp).
+				Str("user_id", evt.User).
+				Str("bot_id", evt.BotID).
+				Msg("Ignoring ephemeral message")
+			return nil, nil
+		}
 		if evt.SubType == slack.MsgSubTypeMessageChanged && evt.SubMessage.SubType == "huddle_thread" {
 			room := evt.SubMessage.Room
 			if room == nil || !room.HasEnded || room.DateEnd == 0 || time.Since(time.Unix(room.DateEnd, 0)) > huddleEndMaxAge {
