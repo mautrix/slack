@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +48,7 @@ var (
 	_ bridgev2.RoomNameHandlingNetworkAPI     = (*SlackClient)(nil)
 	_ bridgev2.RoomTopicHandlingNetworkAPI    = (*SlackClient)(nil)
 	_ bridgev2.MembershipHandlingNetworkAPI   = (*SlackClient)(nil)
+	_ bridgev2.PollHandlingNetworkAPI         = (*SlackClient)(nil)
 )
 
 func (s *SlackClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
@@ -291,12 +293,99 @@ func (s *SlackClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridge
 	if s.Client == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
+	if strings.HasPrefix(string(msg.TargetMessage.PartID), pollVotePartPrefix) {
+		return fmt.Errorf("%w: poll votes can't be deleted", bridgev2.ErrUnsupportedMessageType)
+	}
 	_, channelID, messageID, ok := slackid.ParseMessageID(msg.TargetMessage.ID)
 	if !ok {
 		return errors.New("invalid message ID")
 	}
 	_, _, err := s.Client.DeleteMessageContext(ctx, channelID, messageID)
 	return wrapSlackMatrixError(err)
+}
+
+const pollVotePartPrefix = "vote:"
+
+func (s *SlackClient) HandleMatrixPollStart(ctx context.Context, msg *bridgev2.MatrixPollStart) (*bridgev2.MatrixMessageResponse, error) {
+	return nil, bridgev2.ErrPollsNotSupported
+}
+
+func (s *SlackClient) HandleMatrixPollVote(ctx context.Context, msg *bridgev2.MatrixPollVote) (*bridgev2.MatrixMessageResponse, error) {
+	if s.Client == nil {
+		return nil, bridgev2.ErrNotLoggedIn
+	}
+	pollMeta := msg.VoteTo.Metadata.(*slackid.MessageMetadata).Poll
+	if pollMeta == nil {
+		return nil, fmt.Errorf("%w: votes in this poll can't be bridged", bridgev2.ErrUnsupportedMessageType)
+	} else if len(msg.Content.Response.Answers) != 1 {
+		return nil, fmt.Errorf("%w: exactly one option must be chosen", bridgev2.ErrUnsupportedMessageType)
+	}
+	answerIdx, err := strconv.Atoi(msg.Content.Response.Answers[0])
+	if err != nil || answerIdx < 0 || answerIdx >= len(pollMeta.Actions) {
+		return nil, fmt.Errorf("unknown poll answer ID %q", msg.Content.Response.Answers[0])
+	}
+	action := pollMeta.Actions[answerIdx]
+	teamID, channelID, messageTS, ok := slackid.ParseMessageID(msg.VoteTo.ID)
+	if !ok {
+		return nil, errors.New("invalid message ID")
+	}
+	if action.BlockID != "" {
+		container := slack.BlockActionsContainer{
+			Type:        "message",
+			MessageTS:   messageTS,
+			ChannelID:   channelID,
+			IsEphemeral: pollMeta.IsEphemeral,
+		}
+		if action.AttachmentID != "" {
+			container.Type = "message_attachment"
+			container.AttachmentID, _ = strconv.Atoi(action.AttachmentID)
+		}
+		err = s.Client.BlockActionsContext(ctx, &slack.BlockActionsParams{
+			ServiceID:     pollMeta.BotID,
+			ServiceTeamID: teamID,
+			Actions: []slack.BlockActionsAction{{
+				ActionID: action.ActionID,
+				BlockID:  action.BlockID,
+				Type:     slack.ActionType(action.Type),
+				Text:     slack.NewTextBlockObject(slack.PlainTextType, action.Text, true, false),
+				Value:    action.Value,
+			}},
+			Container: container,
+		})
+	} else {
+		attachmentAction := slack.AttachmentAction{
+			Name:  action.Name,
+			Type:  slack.ActionType(action.Type),
+			Value: action.Value,
+		}
+		if action.Type == "select" {
+			attachmentAction.Value = ""
+			attachmentAction.SelectedOptions = []slack.AttachmentActionOption{{Value: action.Value}}
+		}
+		err = s.Client.AttachmentActionContext(ctx, &slack.AttachmentActionParams{
+			ServiceID: pollMeta.BotID,
+			Payload: slack.AttachmentActionPayload{
+				Actions:      []slack.AttachmentAction{attachmentAction},
+				AttachmentID: action.AttachmentID,
+				CallbackID:   action.CallbackID,
+				ChannelID:    channelID,
+				IsEphemeral:  pollMeta.IsEphemeral,
+				MessageTS:    messageTS,
+			},
+		})
+	}
+	if err != nil {
+		return nil, wrapSlackMatrixError(err)
+	}
+	return &bridgev2.MatrixMessageResponse{
+		DB: &database.Message{
+			ID:        msg.VoteTo.ID,
+			PartID:    networkid.PartID(pollVotePartPrefix + msg.Event.ID),
+			SenderID:  slackid.MakeUserID(s.TeamID, s.UserID),
+			Timestamp: msg.VoteTo.Timestamp,
+			Metadata:  &slackid.MessageMetadata{},
+		},
+	}, nil
 }
 
 func unknownEmojiError(key string) error {

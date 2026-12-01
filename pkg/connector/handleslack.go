@@ -303,7 +303,8 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 				Str("message_id", string(slackid.MakeMessageID(s.TeamID, evt.Channel, evt.Timestamp))).
 				Str("message_sender", sender).
 				Str("subtype", evt.SubType).
-				Bool("hidden", evt.Hidden)
+				Bool("hidden", evt.Hidden).
+				Bool("is_ephemeral", evt.IsEphemeral)
 			if evt.SubMessage != nil {
 				c = c.
 					Str("sub_message_user", evt.SubMessage.User).
