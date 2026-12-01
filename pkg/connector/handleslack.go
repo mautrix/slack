@@ -36,6 +36,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-slack/pkg/msgconv"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
@@ -630,6 +631,9 @@ func (s *SlackClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, 
 	}
 	// Tombstones of thread roots don't include files, remove all parts other than the text
 	for _, part := range existing {
+		if part.PartID == msgconv.PollPartID || strings.HasPrefix(string(part.PartID), pollVotePartPrefix) {
+			continue
+		}
 		if slices.ContainsFunc(converted.ModifiedParts, func(m *bridgev2.ConvertedEditPart) bool { return m.Part == part }) ||
 			slices.Contains(converted.DeletedParts, part) {
 			continue
