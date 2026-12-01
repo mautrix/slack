@@ -309,7 +309,8 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 				c = c.
 					Str("sub_message_user", evt.SubMessage.User).
 					Str("sub_message_bot_id", evt.SubMessage.BotID).
-					Str("sub_message_subtype", evt.SubMessage.SubType)
+					Str("sub_message_subtype", evt.SubMessage.SubType).
+					Bool("sub_message_is_ephemeral", evt.SubMessage.IsEphemeral)
 			}
 			return c
 		})
@@ -590,9 +591,13 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 		meta.Sender = bridgev2.EventSender{ForceEditOrigSender: true}
 	}
 	if meta.Type == bridgev2.RemoteEventMessageRemove {
+		targetMessage := slackid.MakeMessageID(s.TeamID, evt.Channel, evt.DeletedTimestamp)
+		meta.PreHandleFunc = func(ctx context.Context, portal *bridgev2.Portal) {
+			s.deletePollVotes(ctx, portal, targetMessage)
+		}
 		return &simplevent.MessageRemove{
 			EventMeta:     meta,
-			TargetMessage: slackid.MakeMessageID(s.TeamID, evt.Channel, evt.DeletedTimestamp),
+			TargetMessage: targetMessage,
 		}
 	}
 	msg := &simplevent.Message[*slack.MessageEvent]{

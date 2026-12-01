@@ -495,7 +495,8 @@ func (mc *MessageConverter) renderSlackActionBlock(ctx context.Context, block *s
 				buttons = append(buttons, fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(url), labelHTML))
 			} else {
 				buttons = append(buttons, fmt.Sprintf("&lt;%s&gt;", labelHTML))
-				addButtonText = !mc.ExtEvPolls
+				_, isButton := element.(*slack.ButtonBlockElement)
+				addButtonText = addButtonText || !mc.ExtEvPolls || !isButton
 			}
 		}
 	}

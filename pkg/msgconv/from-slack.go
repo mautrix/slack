@@ -217,25 +217,37 @@ func (mc *MessageConverter) EditToMatrix(
 	}
 	pollPart := mc.makePollPart(ctx, msg)
 	existingPoll, hasExistingPoll := existingMap[PollPartID]
-	if hasExistingPoll && pollPart != nil && slices.EqualFunc(
-		existingPoll.Metadata.(*slackid.MessageMetadata).Poll.Actions,
-		pollPart.DBMetadata.(*slackid.MessageMetadata).Poll.Actions,
-		func(a, b *slackid.PollAction) bool { return a.Text == b.Text },
-	) {
-		existingPoll.Metadata.(*slackid.MessageMetadata).Poll = pollPart.DBMetadata.(*slackid.MessageMetadata).Poll
-		output.ModifiedParts = append(output.ModifiedParts, &bridgev2.ConvertedEditPart{
-			Part:       existingPoll,
-			Type:       event.EventUnstablePollStart,
-			Content:    &event.MessageEventContent{},
-			DontBridge: true,
-		})
-		return output, nil
+	if hasExistingPoll && pollPart != nil {
+		existingMeta := existingPoll.Metadata.(*slackid.MessageMetadata)
+		newPoll := pollPart.DBMetadata.(*slackid.MessageMetadata).Poll
+		if slices.EqualFunc(existingMeta.Poll.Actions, newPoll.Actions, func(a, b *slackid.PollAction) bool {
+			return a.Text == b.Text
+		}) {
+			existingMeta.Poll = newPoll
+			output.ModifiedParts = append(output.ModifiedParts, &bridgev2.ConvertedEditPart{
+				Part:       existingPoll,
+				Type:       event.EventUnstablePollStart,
+				Content:    &event.MessageEventContent{},
+				DontBridge: true,
+			})
+			return output, nil
+		}
 	}
 	if hasExistingPoll {
 		output.DeletedParts = append(output.DeletedParts, existingPoll)
 	}
 	if pollPart != nil {
+		if msg.Username != "" {
+			pollPart.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+				ID:          msg.Username,
+				Displayname: msg.Username,
+			}
+		}
+		pollPart.Content.BeeperBroadcastOutsideThread = msg.SubType == slack.MsgSubTypeThreadBroadcast
 		output.AddedParts = &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{pollPart}}
+		if editTargetPart.ThreadRoot != "" {
+			output.AddedParts.ThreadRoot = &editTargetPart.ThreadRoot
+		}
 	}
 	return output, nil
 }
@@ -649,7 +661,7 @@ func blockPollActions(blocks slack.Blocks, attachmentID string) (actions []*slac
 		}
 		for _, element := range actionBlock.Elements.ElementSet {
 			button, ok := element.(*slack.ButtonBlockElement)
-			if !ok || button.URL != "" || button.Text == nil {
+			if !ok || button.URL != "" || button.Text == nil || button.Confirm != nil {
 				continue
 			}
 			actions = append(actions, &slackid.PollAction{
@@ -667,6 +679,9 @@ func blockPollActions(blocks slack.Blocks, attachmentID string) (actions []*slac
 
 func attachmentPollActions(att *slack.Attachment) (actions []*slackid.PollAction) {
 	for _, action := range att.Actions {
+		if action.Confirm != nil {
+			continue
+		}
 		makeAction := func(text, value string) *slackid.PollAction {
 			return &slackid.PollAction{
 				AttachmentID: att.IDString(),

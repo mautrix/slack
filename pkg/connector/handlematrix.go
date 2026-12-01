@@ -306,6 +306,23 @@ func (s *SlackClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridge
 
 const pollVotePartPrefix = "vote:"
 
+func (s *SlackClient) deletePollVotes(ctx context.Context, portal *bridgev2.Portal, messageID networkid.MessageID) {
+	parts, err := s.Main.br.DB.Message.GetAllPartsByID(ctx, portal.Receiver, messageID)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get message parts to delete poll votes")
+		return
+	}
+	for _, part := range parts {
+		if !strings.HasPrefix(string(part.PartID), pollVotePartPrefix) {
+			continue
+		}
+		err = s.Main.br.DB.Message.Delete(ctx, part.RowID)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Str("part_id", string(part.PartID)).Msg("Failed to delete poll vote")
+		}
+	}
+}
+
 func (s *SlackClient) HandleMatrixPollStart(ctx context.Context, msg *bridgev2.MatrixPollStart) (*bridgev2.MatrixMessageResponse, error) {
 	return nil, bridgev2.ErrPollsNotSupported
 }
@@ -329,7 +346,7 @@ func (s *SlackClient) HandleMatrixPollVote(ctx context.Context, msg *bridgev2.Ma
 	if !ok {
 		return nil, errors.New("invalid message ID")
 	}
-	if action.BlockID != "" {
+	if action.ActionID != "" {
 		container := slack.BlockActionsContainer{
 			Type:        "message",
 			MessageTS:   messageTS,
