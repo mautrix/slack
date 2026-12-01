@@ -228,11 +228,5 @@ func (s *SlackClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 		caps.ID += "+disallow_delete"
 		caps.Delete = event.CapLevelRejected
 	}
-	if s.Main.Config.ExtEvPolls {
-		caps = ptr.Clone(caps)
-		caps.ID += "+poll_votes"
-		caps.Poll = event.CapLevelPartialSupport
-		caps.PollMaxOptions = 1
-	}
 	return caps
 }
