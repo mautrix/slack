@@ -234,7 +234,7 @@ func (mc *MessageConverter) EditToMatrix(
 		}
 	}
 	if hasExistingPoll {
-		output.DeletedParts = append(output.DeletedParts, existingPoll)
+		mc.removePollPart(ctx, portal, intent, existingPoll)
 	}
 	if pollPart != nil {
 		if msg.Username != "" {
@@ -250,6 +250,24 @@ func (mc *MessageConverter) EditToMatrix(
 		}
 	}
 	return output, nil
+}
+
+func (mc *MessageConverter) removePollPart(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, part *database.Message) {
+	log := zerolog.Ctx(ctx).With().Stringer("poll_mxid", part.MXID).Logger()
+	_, err := intent.SendMessage(ctx, portal.MXID, event.EventRedaction, &event.Content{
+		Parsed: &event.RedactionEventContent{
+			Redacts:               part.MXID,
+			DontRenderPlaceholder: true,
+		},
+	}, &bridgev2.MatrixSendExtra{MessageMeta: part})
+	if err != nil {
+		log.Err(err).Msg("Failed to redact poll part of answered prompt")
+		return
+	}
+	err = portal.Bridge.DB.Message.Delete(ctx, part.RowID)
+	if err != nil {
+		log.Err(err).Msg("Failed to delete poll part of answered prompt from database")
+	}
 }
 
 func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client) *bridgev2.ConvertedMessagePart {
