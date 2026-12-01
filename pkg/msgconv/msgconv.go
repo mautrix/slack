@@ -53,6 +53,7 @@ const (
 	contextKeyPortal contextKey = iota
 	contextKeySource
 	contextKeyMessageFiles
+	contextKeyMessageBotID
 )
 
 type SlackClientProvider interface {
