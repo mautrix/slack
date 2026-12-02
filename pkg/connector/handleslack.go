@@ -37,6 +37,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-slack/pkg/msgconv"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
@@ -304,12 +305,14 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 				Str("message_id", string(slackid.MakeMessageID(s.TeamID, evt.Channel, evt.Timestamp))).
 				Str("message_sender", sender).
 				Str("subtype", evt.SubType).
-				Bool("hidden", evt.Hidden)
+				Bool("hidden", evt.Hidden).
+				Bool("is_ephemeral", evt.IsEphemeral)
 			if evt.SubMessage != nil {
 				c = c.
 					Str("sub_message_user", evt.SubMessage.User).
 					Str("sub_message_bot_id", evt.SubMessage.BotID).
-					Str("sub_message_subtype", evt.SubMessage.SubType)
+					Str("sub_message_subtype", evt.SubMessage.SubType).
+					Bool("sub_message_is_ephemeral", evt.SubMessage.IsEphemeral)
 			}
 			return c
 		})
@@ -590,9 +593,13 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 		meta.Sender = bridgev2.EventSender{ForceEditOrigSender: true}
 	}
 	if meta.Type == bridgev2.RemoteEventMessageRemove {
+		targetMessage := slackid.MakeMessageID(s.TeamID, evt.Channel, evt.DeletedTimestamp)
+		meta.PreHandleFunc = func(ctx context.Context, portal *bridgev2.Portal) {
+			s.deletePollVotes(ctx, portal, targetMessage)
+		}
 		return &simplevent.MessageRemove{
 			EventMeta:     meta,
-			TargetMessage: slackid.MakeMessageID(s.TeamID, evt.Channel, evt.DeletedTimestamp),
+			TargetMessage: targetMessage,
 		}
 	}
 	msg := &simplevent.Message[*slack.MessageEvent]{
@@ -625,6 +632,9 @@ func (s *SlackClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, 
 	}
 	// Tombstones of thread roots don't include files, remove all parts other than the text
 	for _, part := range existing {
+		if part.PartID == msgconv.PollPartID || strings.HasPrefix(string(part.PartID), pollVotePartPrefix) {
+			continue
+		}
 		if slices.ContainsFunc(converted.ModifiedParts, func(m *bridgev2.ConvertedEditPart) bool { return m.Part == part }) ||
 			slices.Contains(converted.DeletedParts, part) {
 			continue

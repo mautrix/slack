@@ -495,7 +495,9 @@ func (mc *MessageConverter) renderSlackActionBlock(ctx context.Context, block *s
 				buttons = append(buttons, fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(url), labelHTML))
 			} else {
 				buttons = append(buttons, fmt.Sprintf("&lt;%s&gt;", labelHTML))
-				addButtonText = true
+				button, isButton := element.(*slack.ButtonBlockElement)
+				botID, _ := ctx.Value(contextKeyMessageBotID).(string)
+				addButtonText = addButtonText || !mc.ExtEvPolls || !isButton || button.Confirm != nil || botID == ""
 			}
 		}
 	}
@@ -767,7 +769,7 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 		if attachment.IsMsgUnfurl {
 			startLen := htmlText.Len()
 			for _, message_block := range attachment.MessageBlocks {
-				renderedAttachment := mc.blocksToHTML(ctx, message_block.Message.Blocks, true, mentions)
+				renderedAttachment := mc.blocksToHTML(context.WithValue(ctx, contextKeyMessageBotID, ""), message_block.Message.Blocks, true, mentions)
 				htmlText.WriteString(fmt.Sprintf("<blockquote><b>%s</b><br>%s<a href=\"%s\"><i>%s</i></a><br></blockquote>",
 					attachment.AuthorName, renderedAttachment, attachment.FromURL, attachment.Footer))
 			}
