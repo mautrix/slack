@@ -45,4 +45,4 @@ require (
 	maunium.net/go/mauflag v1.0.0 // indirect
 )
 
-replace github.com/slack-go/slack => github.com/beeper/slackgo v0.0.0-20261123112530-4c5484435938
+replace github.com/slack-go/slack => github.com/beeper/slackgo v0.0.0-20261203185118-1fb4be362e88

@@ -138,8 +138,9 @@ type chatInfoCacheEntry struct {
 }
 
 type userGroupCacheEntry struct {
-	name  string
-	users []string
+	name      string
+	users     []string
+	expiresAt time.Time
 }
 
 type SlackClient struct {
@@ -170,6 +171,7 @@ type SlackClient struct {
 	starredChannels        *exsync.Set[string]
 	userGroupInfoCache     map[string]*userGroupCacheEntry
 	userGroupInfoCacheTS   time.Time
+	userGroupBackoffUntil  time.Time
 	userGroupInfoCacheLock sync.Mutex
 	lastReadCache          map[string]string
 	lastReadCacheLock      sync.Mutex
@@ -197,6 +199,10 @@ func slackPageLimit(unlimited bool, remaining int) int {
 
 func (s *SlackClient) GetClient() *slack.Client {
 	return s.Client
+}
+
+func (s *SlackClient) isEnterprise() bool {
+	return strings.HasPrefix(s.TeamID, "E")
 }
 
 func (s *SlackClient) sendConnectionErrorState(err error) {
