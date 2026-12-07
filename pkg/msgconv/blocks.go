@@ -695,7 +695,7 @@ func (mc *MessageConverter) trySlackBlocksToMatrix(ctx context.Context, portal *
 
 func isImageAttachment(att *slack.Attachment) bool {
 	return att.Title == "" &&
-		att.Fields == nil &&
+		len(att.Fields) == 0 &&
 		att.Text == "" &&
 		att.AuthorName == "" &&
 		len(att.Blocks.BlockSet) == 1 &&
@@ -708,7 +708,7 @@ func isImageUnfurl(att *slack.Attachment) bool {
 		att.AuthorName == "" &&
 		att.Pretext == "" &&
 		att.Footer == "" &&
-		att.Fields == nil &&
+		len(att.Fields) == 0 &&
 		len(att.Blocks.BlockSet) == 0 &&
 		att.ImageURL != ""
 }
