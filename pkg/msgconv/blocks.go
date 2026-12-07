@@ -132,7 +132,7 @@ func (mc *MessageConverter) attachmentToURLPreview(ctx context.Context, portal *
 	var title string
 	if attachment.Title != "" {
 		title = mc.convertLinkPreviewTitle(ctx, attachment.Title)
-	} else if mxc == "" && file == nil {
+	} else if mxc == "" && (file == nil || file.URL == "") {
 		return nil
 	} else {
 		title = strings.Split(path.Base(imageURL), "?")[0]
