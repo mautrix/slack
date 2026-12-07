@@ -703,6 +703,10 @@ func isImageUnfurl(att *slack.Attachment) bool {
 	return att.Title == "" &&
 		att.Text == "" &&
 		att.AuthorName == "" &&
+		att.Pretext == "" &&
+		att.Footer == "" &&
+		att.Fields == nil &&
+		len(att.Blocks.BlockSet) == 0 &&
 		att.ImageURL != ""
 }
 
