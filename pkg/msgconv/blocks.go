@@ -129,21 +129,10 @@ func (mc *MessageConverter) attachmentToURLPreview(ctx context.Context, portal *
 			}
 		}
 	}
-	var title string
-	if attachment.Title != "" {
-		title = mc.convertLinkPreviewTitle(ctx, attachment.Title)
-	} else if mxc == "" && (file == nil || file.URL == "") {
-		return nil
-	} else {
-		title = attachment.FromURL
-		if parsedURL, err := url.Parse(imageURL); err == nil && strings.Trim(parsedURL.Path, "/") != "" {
-			title = path.Base(parsedURL.Path)
-		}
-	}
 	return &event.BeeperLinkPreview{
 		LinkPreview: event.LinkPreview{
 			CanonicalURL: attachment.FromURL,
-			Title:        title,
+			Title:        mc.convertLinkPreviewTitle(ctx, attachment.Title),
 			SiteName:     attachment.ServiceName,
 			Type:         "website",
 			Description:  mc.mrkdwnToPlainText(ctx, attachment.Text),
@@ -695,22 +684,11 @@ func (mc *MessageConverter) trySlackBlocksToMatrix(ctx context.Context, portal *
 
 func isImageAttachment(att *slack.Attachment) bool {
 	return att.Title == "" &&
-		len(att.Fields) == 0 &&
+		att.Fields == nil &&
 		att.Text == "" &&
 		att.AuthorName == "" &&
 		len(att.Blocks.BlockSet) == 1 &&
 		att.Blocks.BlockSet[0].BlockType() == slack.MBTImage
-}
-
-func isImageUnfurl(att *slack.Attachment) bool {
-	return att.Title == "" &&
-		att.Text == "" &&
-		att.AuthorName == "" &&
-		att.Pretext == "" &&
-		att.Footer == "" &&
-		len(att.Fields) == 0 &&
-		len(att.Blocks.BlockSet) == 0 &&
-		att.ImageURL != ""
 }
 
 func (mc *MessageConverter) renderAttachmentFallback(ctx context.Context, attachment slack.Attachment, mentions *event.Mentions) string {
@@ -819,10 +797,8 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 					htmlText.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", fallback))
 				}
 			}
-		} else if attachment.FromURL != "" && attachment.OriginalURL != "" && (attachment.Title != "" || isImageUnfurl(&attachment)) && (len(attachment.Fields) == 0 || !attachment.IsAppUnfurl) && len(attachment.Actions) == 0 {
-			if preview := mc.attachmentToURLPreview(ctx, portal, intent, attachment); preview != nil {
-				urlPreviews = append(urlPreviews, preview)
-			}
+		} else if attachment.FromURL != "" && attachment.OriginalURL != "" && (attachment.Title != "" || attachment.ImageURL == attachment.FromURL) && (len(attachment.Fields) == 0 || !attachment.IsAppUnfurl) && len(attachment.Actions) == 0 {
+			urlPreviews = append(urlPreviews, mc.attachmentToURLPreview(ctx, portal, intent, attachment))
 			continue
 		} else if len(attachment.Blocks.BlockSet) > 0 {
 			for _, message_block := range attachment.Blocks.BlockSet {
