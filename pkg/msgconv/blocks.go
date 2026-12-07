@@ -135,7 +135,10 @@ func (mc *MessageConverter) attachmentToURLPreview(ctx context.Context, portal *
 	} else if mxc == "" && (file == nil || file.URL == "") {
 		return nil
 	} else {
-		title = strings.Split(path.Base(imageURL), "?")[0]
+		title = attachment.FromURL
+		if parsedURL, err := url.Parse(imageURL); err == nil && strings.Trim(parsedURL.Path, "/") != "" {
+			title = path.Base(parsedURL.Path)
+		}
 	}
 	return &event.BeeperLinkPreview{
 		LinkPreview: event.LinkPreview{
