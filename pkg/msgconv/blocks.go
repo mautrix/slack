@@ -129,10 +129,18 @@ func (mc *MessageConverter) attachmentToURLPreview(ctx context.Context, portal *
 			}
 		}
 	}
+	var title string
+	if attachment.Title != "" {
+		title = mc.convertLinkPreviewTitle(ctx, attachment.Title)
+	} else if mxc == "" && file == nil {
+		return nil
+	} else {
+		title = strings.Split(path.Base(imageURL), "?")[0]
+	}
 	return &event.BeeperLinkPreview{
 		LinkPreview: event.LinkPreview{
 			CanonicalURL: attachment.FromURL,
-			Title:        mc.convertLinkPreviewTitle(ctx, attachment.Title),
+			Title:        title,
 			SiteName:     attachment.ServiceName,
 			Type:         "website",
 			Description:  mc.mrkdwnToPlainText(ctx, attachment.Text),
@@ -691,6 +699,13 @@ func isImageAttachment(att *slack.Attachment) bool {
 		att.Blocks.BlockSet[0].BlockType() == slack.MBTImage
 }
 
+func isImageUnfurl(att *slack.Attachment) bool {
+	return att.Title == "" &&
+		att.Text == "" &&
+		att.AuthorName == "" &&
+		att.ImageURL != ""
+}
+
 func (mc *MessageConverter) renderAttachmentFallback(ctx context.Context, attachment slack.Attachment, mentions *event.Mentions) string {
 	var attachParts []string
 	if attachment.AuthorName != "" {
@@ -797,8 +812,10 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 					htmlText.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", fallback))
 				}
 			}
-		} else if attachment.FromURL != "" && attachment.OriginalURL != "" && attachment.Title != "" && (len(attachment.Fields) == 0 || !attachment.IsAppUnfurl) && len(attachment.Actions) == 0 {
-			urlPreviews = append(urlPreviews, mc.attachmentToURLPreview(ctx, portal, intent, attachment))
+		} else if attachment.FromURL != "" && attachment.OriginalURL != "" && (attachment.Title != "" || isImageUnfurl(&attachment)) && (len(attachment.Fields) == 0 || !attachment.IsAppUnfurl) && len(attachment.Actions) == 0 {
+			if preview := mc.attachmentToURLPreview(ctx, portal, intent, attachment); preview != nil {
+				urlPreviews = append(urlPreviews, preview)
+			}
 			continue
 		} else if len(attachment.Blocks.BlockSet) > 0 {
 			for _, message_block := range attachment.Blocks.BlockSet {
