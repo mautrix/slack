@@ -196,7 +196,7 @@ func (mc *MessageConverter) fileToSlack(
 	}
 	size := stat.Size()
 	if content.MSC3245Voice != nil && content.Info.MimeType != "audio/webm; codecs=opus" && content.Info.MimeType != "audio/mp4" && ffmpeg.Supported() {
-		replFile, err := ffmpeg.ConvertPath(ctx, file.Name(), ".webm", []string{}, []string{"-c:a", "copy"}, true)
+		replFile, err := ffmpeg.ConvertPath(ctx, file.Name(), ".webm", []string{"-f", "ogg"}, []string{"-c:a", "copy"}, true)
 		if err != nil {
 			log.Err(err).Msg("Failed to convert voice message")
 			return nil, ErrMediaConvertFailed

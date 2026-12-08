@@ -536,21 +536,19 @@ func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridg
 			}
 		}
 		if convertAudio {
-			destFile := dest.(*os.File)
-			_ = destFile.Close()
 			sourceMime := file.Mimetype
 			// Slack claims audio messages are webm/opus, but actually stores mp4/aac?
 			if strings.HasSuffix(url, ".mp4") || strings.HasSuffix(url, ".m4a") {
 				sourceMime = "audio/mp4"
 			}
-			tempFileWithExt := destFile.Name() + exmime.ExtensionFromMimetype(sourceMime)
-			err = os.Rename(destFile.Name(), tempFileWithExt)
-			if err != nil {
-				log.Err(err).Msg("Failed to rename temp file")
-				retErr = makeErrorMessage(partID, "Failed to rename temp file")
-				return
+			demuxer := ffmpeg.DemuxerFromMime(sourceMime)
+			if demuxer == "" {
+				log.Debug().Str("source_mime", sourceMime).Msg("No demuxer found for mime type")
+				retErr = makeErrorMessage(partID, "Failed to convert voice message: unsupported mime type")
+				return nil, fmt.Errorf("no demuxer found for mimetype %s", sourceMime)
 			}
-			res.ReplacementFile, err = ffmpeg.ConvertPath(ctx, tempFileWithExt, ".ogg", []string{}, []string{"-c:a", "libopus"}, true)
+			destFile := dest.(*os.File)
+			res.ReplacementFile, err = ffmpeg.ConvertPath(ctx, destFile.Name(), ".ogg", []string{"-f", demuxer}, []string{"-c:a", "libopus"}, true)
 			if err != nil {
 				log.Err(err).Msg("Failed to convert voice message")
 				retErr = makeErrorMessage(partID, "Failed to convert voice message")
