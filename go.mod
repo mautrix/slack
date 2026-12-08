@@ -16,7 +16,7 @@ require (
 	go.mau.fi/util v0.11.2-0.20261123232031-42f343a1bef8
 	golang.org/x/net v0.62.0
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.33.1-0.20261124181705-cd9fbdda8ed9
+	maunium.net/go/mautrix v0.33.1-0.20261201134405-8ab817763b0e
 )
 
 require (
@@ -45,4 +45,4 @@ require (
 	maunium.net/go/mauflag v1.0.0 // indirect
 )
 
-replace github.com/slack-go/slack => github.com/beeper/slackgo v0.0.0-20261201014122-87ae2bceaf86
+replace github.com/slack-go/slack => github.com/beeper/slackgo v0.0.0-20261208093509-e895b6277a14

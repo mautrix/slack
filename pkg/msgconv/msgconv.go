@@ -52,6 +52,7 @@ type contextKey int
 const (
 	contextKeyPortal contextKey = iota
 	contextKeySource
+	contextKeyTables
 	contextKeyMessageFiles
 	contextKeyMessageBotID
 )

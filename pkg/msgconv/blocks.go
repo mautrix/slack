@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -436,6 +437,8 @@ func (mc *MessageConverter) renderSlackBlock(ctx context.Context, block slack.Bl
 		var buf strings.Builder
 		mc.renderSlackRichTextElements(ctx, b.Elements, mentions, 0, &buf)
 		return format.UnwrapSingleParagraph(buf.String()), false
+	case *slack.TableBlock:
+		return mc.renderSlackTable(ctx, b, mentions), false
 	case *slack.ContextBlock:
 		var htmlText strings.Builder
 		var unsupported bool = false
@@ -653,7 +656,10 @@ func (mc *MessageConverter) blocksToHTML(ctx context.Context, blocks slack.Block
 		var lastBlockWasUnsupported bool = false
 		for _, block := range blocks.BlockSet {
 			text, unsupported := mc.renderSlackBlock(ctx, block, mentions)
-			if !(unsupported && lastBlockWasUnsupported) {
+			if _, isTable := block.(*slack.TableBlock); isTable {
+				// A table can't go inside <p>.
+				htmlText.WriteString(text)
+			} else if !(unsupported && lastBlockWasUnsupported) {
 				htmlText.WriteString(fmt.Sprintf("<p>%s</p>", text))
 			}
 			lastBlockWasUnsupported = unsupported
@@ -743,15 +749,30 @@ func (mc *MessageConverter) renderMessageUnfurlFallback(ctx context.Context, att
 	return htmlText.String()
 }
 
+func isGiphyBlocks(blocks slack.Blocks) bool {
+	return len(blocks.BlockSet) == 2 &&
+		blocks.BlockSet[0].BlockType() == slack.MBTImage &&
+		blocks.BlockSet[1].BlockType() == slack.MBTContext
+}
+
+func isImageBlockWithURL(block slack.Block) bool {
+	imageBlock, ok := block.(*slack.ImageBlock)
+	return ok && imageBlock.ImageURL != ""
+}
+
 func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, blocks slack.Blocks, attachments []slack.Attachment) (*bridgev2.ConvertedMessagePart, error) {
 	// Special case for bots like the Giphy bot which send images in a specific format
-	if len(blocks.BlockSet) == 2 &&
-		blocks.BlockSet[0].BlockType() == slack.MBTImage &&
-		blocks.BlockSet[1].BlockType() == slack.MBTContext {
+	if isGiphyBlocks(blocks) {
 		imageBlock := blocks.BlockSet[0].(*slack.ImageBlock)
 		return mc.renderImageBlock(ctx, portal, intent, imageBlock.ImageURL)
 	}
+	blocks.BlockSet = slices.DeleteFunc(slices.Clone(blocks.BlockSet), isImageBlockWithURL)
+	if len(blocks.BlockSet) == 0 && len(attachments) == 0 {
+		return nil, nil
+	}
 
+	tables := &renderedTables{}
+	ctx = context.WithValue(ctx, contextKeyTables, tables)
 	mentions := &event.Mentions{}
 	urlPreviews := make([]*event.BeeperLinkPreview, 0)
 	var htmlText strings.Builder
@@ -826,6 +847,7 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 	}
 
 	content := format.HTMLToContent(htmlText.String())
+	tables.withTableBody(&content, htmlText.String())
 	content.Mentions = mentions
 	content.BeeperLinkPreviews = urlPreviews
 	return &bridgev2.ConvertedMessagePart{

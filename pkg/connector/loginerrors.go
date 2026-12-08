@@ -31,44 +31,52 @@ import (
 // the client a generic message rather than raw Go error text.
 var (
 	ErrLoginInvalidAuth = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.INVALID_AUTH",
-		Err:        "Slack rejected the token. Please log in again to get a fresh one.",
-		StatusCode: http.StatusUnauthorized,
+		ErrCode:        "FI.MAU.SLACK.INVALID_AUTH",
+		Err:            "Slack rejected the token. Please log in again to get a fresh one.",
+		StatusCode:     http.StatusUnauthorized,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginTokenRevoked = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.TOKEN_REVOKED",
-		Err:        "This token has been revoked. Please log in again.",
-		StatusCode: http.StatusUnauthorized,
+		ErrCode:        "FI.MAU.SLACK.TOKEN_REVOKED",
+		Err:            "This token has been revoked. Please log in again.",
+		StatusCode:     http.StatusUnauthorized,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginAccountInactive = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.ACCOUNT_INACTIVE",
-		Err:        "This Slack account has been deactivated. Ask a workspace admin to reactivate it.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.SLACK.ACCOUNT_INACTIVE",
+		Err:            "This Slack account has been deactivated. Ask a workspace admin to reactivate it.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 	ErrLoginMissingScope = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.MISSING_SCOPE",
-		Err:        "This token is missing permissions the bridge needs. Please reinstall the app and try again.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.SLACK.MISSING_SCOPE",
+		Err:            "This token is missing permissions the bridge needs. Please reinstall the app and try again.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginTeamDisabled = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.TEAM_UNAVAILABLE",
-		Err:        "This Slack workspace is no longer available.",
-		StatusCode: http.StatusForbidden,
+		ErrCode:        "FI.MAU.SLACK.TEAM_UNAVAILABLE",
+		Err:            "This Slack workspace is no longer available.",
+		StatusCode:     http.StatusForbidden,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 	ErrLoginRateLimited = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.RATE_LIMITED",
-		Err:        "Slack is rate limiting the login. Please wait a moment and try again.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.SLACK.RATE_LIMITED",
+		Err:            "Slack is rate limiting the login. Please wait a moment and try again.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindRemoteLimit,
 	}
 	ErrLoginCaptchaRejected = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.CAPTCHA_REJECTED",
-		Err:        "Slack rejected the CAPTCHA. Please try again.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.SLACK.CAPTCHA_REJECTED",
+		Err:            "Slack rejected the CAPTCHA. Please try again.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrLoginBrowserRequired = bridgev2.RespError{
-		ErrCode:    "FI.MAU.SLACK.BROWSER_REQUIRED",
-		Err:        "This workspace requires signing in through a browser. Use the auth token login flow instead.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.SLACK.BROWSER_REQUIRED",
+		Err:            "This workspace requires signing in through a browser. Use the auth token login flow instead.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUnsupported,
 	}
 	ErrLoginUnknown = bridgev2.RespError(mautrix.MUnknown.WithMessage("Internal error logging in to Slack"))
 )
@@ -113,7 +121,9 @@ func wrapSlackLoginError(err error) error {
 		mapped = ErrLoginTeamDisabled
 	case "ratelimited", "rate_limited":
 		mapped = ErrLoginRateLimited
-	case "captcha_required", "invalid_captcha", "challenge_failed":
+	case "captcha_required":
+		mapped = ErrLoginCaptchaRejected.WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
+	case "invalid_captcha", "challenge_failed":
 		mapped = ErrLoginCaptchaRejected
 	case "browser_auth_required", "sso_required", "saml_required":
 		mapped = ErrLoginBrowserRequired

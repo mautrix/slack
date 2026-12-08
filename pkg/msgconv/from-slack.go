@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -89,7 +91,8 @@ func (mc *MessageConverter) ToMatrix(
 			output.Parts = append(output.Parts, part)
 		}
 	}
-	if len(output.Parts) == 0 {
+	imageBlockParts := mc.imageBlocksToMatrix(ctx, portal, intent, msg.Blocks, nil)
+	if len(output.Parts) == 0 && len(imageBlockParts) == 0 {
 		output.Parts = append(output.Parts, &bridgev2.ConvertedMessagePart{
 			Type:       event.EventMessage,
 			Content:    &event.MessageEventContent{MsgType: event.MsgText},
@@ -100,6 +103,7 @@ func (mc *MessageConverter) ToMatrix(
 			CaptionMerged: true,
 		}
 	}
+	output.Parts = append(output.Parts, imageBlockParts...)
 	if pollPart := mc.makePollPart(ctx, msg); pollPart != nil {
 		output.Parts = append(output.Parts, pollPart)
 	}
@@ -130,6 +134,9 @@ func (mc *MessageConverter) EditToMatrix(
 	existing []*database.Message,
 ) (*bridgev2.ConvertedEdit, error) {
 	editTargetPart := existing[0]
+	if textPartIdx := slices.IndexFunc(existing, func(part *database.Message) bool { return part.PartID == "" }); textPartIdx >= 0 {
+		editTargetPart = existing[textPartIdx]
+	}
 	meta := editTargetPart.Metadata.(*slackid.MessageMetadata)
 	if msg.Edited != nil && meta.LastEditTS >= msg.Edited.Timestamp {
 		return nil, fmt.Errorf(
@@ -142,10 +149,15 @@ func (mc *MessageConverter) EditToMatrix(
 	client := source.Client.(SlackClientProvider).GetClient()
 	output := &bridgev2.ConvertedEdit{}
 	existingMap := make(map[networkid.PartID]*database.Message, len(existing))
+	blockPartIDs := imageBlockPartIDs(msg.Blocks)
 	for _, part := range existing {
 		existingMap[part.PartID] = part
 		partType, _, innerPartID, ok := slackid.ParsePartID(part.PartID)
-		if ok && partType == slackid.PartTypeAttachment {
+		if ok && partType == slackid.PartTypeBlock {
+			if !slices.Contains(blockPartIDs, part.PartID) {
+				output.DeletedParts = append(output.DeletedParts, part)
+			}
+		} else if ok && partType == slackid.PartTypeAttachment {
 			attachmentStillExists := slices.ContainsFunc(msg.Attachments, func(attachment slack.Attachment) bool {
 				return attachment.IDString() == innerPartID
 			})
@@ -155,6 +167,7 @@ func (mc *MessageConverter) EditToMatrix(
 		}
 	}
 	modifiedPart := mc.makeTextPart(ctx, msg, portal, intent, client)
+	var addedParts []*bridgev2.ConvertedMessagePart
 	captionMerged := false
 	for i, file := range msg.Files {
 		if isCanvas(&file) {
@@ -204,49 +217,72 @@ func (mc *MessageConverter) EditToMatrix(
 				modifiedPart.Content.GetRelatesTo().SetThread(threadRoot.MXID, threadRoot.MXID)
 			}
 		}
-		editPart := modifiedPart.ToEditPart(editTargetPart)
-		if msg.Edited != nil {
-			meta.LastEditTS = msg.Edited.Timestamp
-		} else {
-			if editPart.TopLevelExtra == nil {
-				editPart.TopLevelExtra = make(map[string]any)
+		if editTargetPart.PartID != "" && !captionMerged {
+			if msg.Edited != nil {
+				modifiedPart.DBMetadata = &slackid.MessageMetadata{LastEditTS: msg.Edited.Timestamp}
 			}
-			editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
+			addedParts = append(addedParts, modifiedPart)
+		} else {
+			editPart := modifiedPart.ToEditPart(editTargetPart)
+			if msg.Edited != nil {
+				meta.LastEditTS = msg.Edited.Timestamp
+			} else {
+				if editPart.TopLevelExtra == nil {
+					editPart.TopLevelExtra = make(map[string]any)
+				}
+				editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
+			}
+			output.ModifiedParts = append(output.ModifiedParts, editPart)
 		}
-		output.ModifiedParts = append(output.ModifiedParts, editPart)
+	} else if editTargetPart.PartID == "" && !meta.CaptionMerged && !editTargetPart.HasFakeMXID() {
+		output.DeletedParts = append(output.DeletedParts, editTargetPart)
 	}
-	pollPart := mc.makePollPart(ctx, msg)
-	existingPoll, hasExistingPoll := existingMap[PollPartID]
-	if hasExistingPoll && pollPart != nil {
-		existingMeta := existingPoll.Metadata.(*slackid.MessageMetadata)
-		newPoll := pollPart.DBMetadata.(*slackid.MessageMetadata).Poll
-		if slices.EqualFunc(existingMeta.Poll.Actions, newPoll.Actions, func(a, b *slackid.PollAction) bool {
-			return a.Text == b.Text
-		}) {
-			existingMeta.Poll = newPoll
-			output.ModifiedParts = append(output.ModifiedParts, &bridgev2.ConvertedEditPart{
-				Part:       existingPoll,
-				Type:       event.EventUnstablePollStart,
-				Content:    &event.MessageEventContent{},
-				DontBridge: true,
-			})
-			return output, nil
-		}
-	}
-	if hasExistingPoll && !mc.removePollPart(ctx, portal, intent, existingPoll) {
-		output.DeletedParts = append(output.DeletedParts, existingPoll)
-	}
-	if pollPart != nil {
+	for _, part := range mc.imageBlocksToMatrix(ctx, portal, intent, msg.Blocks, existingMap) {
 		if msg.Username != "" {
-			pollPart.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+			part.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
 				ID:          msg.Username,
 				Displayname: msg.Username,
 			}
 		}
-		pollPart.Content.BeeperBroadcastOutsideThread = msg.SubType == slack.MsgSubTypeThreadBroadcast
-		output.AddedParts = &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{pollPart}}
-		if editTargetPart.ThreadRoot != "" {
-			output.AddedParts.ThreadRoot = &editTargetPart.ThreadRoot
+		if msg.SubType == slack.MsgSubTypeThreadBroadcast {
+			part.Content.BeeperBroadcastOutsideThread = true
+		}
+		addedParts = append(addedParts, part)
+	}
+	pollPart := mc.makePollPart(ctx, msg)
+	existingPoll, hasExistingPoll := existingMap[PollPartID]
+	if hasExistingPoll && pollPart != nil && slices.EqualFunc(
+		existingPoll.Metadata.(*slackid.MessageMetadata).Poll.Actions,
+		pollPart.DBMetadata.(*slackid.MessageMetadata).Poll.Actions,
+		func(a, b *slackid.PollAction) bool { return a.Text == b.Text },
+	) {
+		existingPoll.Metadata.(*slackid.MessageMetadata).Poll = pollPart.DBMetadata.(*slackid.MessageMetadata).Poll
+		output.ModifiedParts = append(output.ModifiedParts, &bridgev2.ConvertedEditPart{
+			Part:       existingPoll,
+			Type:       event.EventUnstablePollStart,
+			Content:    &event.MessageEventContent{},
+			DontBridge: true,
+		})
+	} else {
+		if hasExistingPoll && !mc.removePollPart(ctx, portal, intent, existingPoll) {
+			output.DeletedParts = append(output.DeletedParts, existingPoll)
+		}
+		if pollPart != nil {
+			if msg.Username != "" {
+				pollPart.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+					ID:          msg.Username,
+					Displayname: msg.Username,
+				}
+			}
+			pollPart.Content.BeeperBroadcastOutsideThread = msg.SubType == slack.MsgSubTypeThreadBroadcast
+			addedParts = append(addedParts, pollPart)
+		}
+	}
+	if len(addedParts) > 0 {
+		output.AddedParts = &bridgev2.ConvertedMessage{Parts: addedParts}
+		if msg.ThreadTimestamp != "" && msg.ThreadTimestamp != msg.Timestamp {
+			teamID, channelID := slackid.ParsePortalID(portal.ID)
+			output.AddedParts.ThreadRoot = ptr.Ptr(slackid.MakeMessageID(teamID, channelID, msg.ThreadTimestamp))
 		}
 	}
 	return output, nil
@@ -270,6 +306,53 @@ func (mc *MessageConverter) removePollPart(ctx context.Context, portal *bridgev2
 		return false
 	}
 	return true
+}
+
+func imageBlockPartIDs(blocks slack.Blocks) []networkid.PartID {
+	if isGiphyBlocks(blocks) {
+		return nil
+	}
+	partIDs := make([]networkid.PartID, len(blocks.BlockSet))
+	urlCounts := make(map[string]int)
+	for i, block := range blocks.BlockSet {
+		if !isImageBlockWithURL(block) {
+			continue
+		}
+		imageURL := block.(*slack.ImageBlock).ImageURL
+		urlHash := sha256.Sum256([]byte(imageURL))
+		partIDs[i] = slackid.MakePartID(slackid.PartTypeBlock, urlCounts[imageURL], hex.EncodeToString(urlHash[:8]))
+		urlCounts[imageURL]++
+	}
+	return partIDs
+}
+
+func (mc *MessageConverter) imageBlocksToMatrix(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	intent bridgev2.MatrixAPI,
+	blocks slack.Blocks,
+	existing map[networkid.PartID]*database.Message,
+) []*bridgev2.ConvertedMessagePart {
+	var parts []*bridgev2.ConvertedMessagePart
+	for i, partID := range imageBlockPartIDs(blocks) {
+		if partID == "" || existing[partID] != nil {
+			continue
+		}
+		imageBlock := blocks.BlockSet[i].(*slack.ImageBlock)
+		part, err := mc.renderImageBlock(ctx, portal, intent, imageBlock.ImageURL)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to render image block")
+			part = makeErrorMessage(partID, "Failed to bridge image")
+		} else {
+			part.ID = partID
+			if imageBlock.Title != nil && imageBlock.Title.Text != "" {
+				part.Content.FileName = part.Content.Body
+				part.Content.Body = imageBlock.Title.Text
+			}
+		}
+		parts = append(parts, part)
+	}
+	return parts
 }
 
 func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client) *bridgev2.ConvertedMessagePart {
@@ -299,6 +382,8 @@ func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, po
 		switch msg.SubType {
 		case slack.MsgSubTypeMeMessage:
 			textPart.Content.MsgType = event.MsgEmote
+		case slack.MsgSubTypeAssistantAppThread:
+			textPart.Content.MsgType = event.MsgNotice
 		case "huddle_thread":
 			textPart.Content.MsgType = event.MsgNotice
 			if msg.Room == nil || !msg.Room.HasEnded {
