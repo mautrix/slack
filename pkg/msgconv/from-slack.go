@@ -543,6 +543,8 @@ func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridg
 			}
 			demuxer := ffmpeg.DemuxerFromMime(sourceMime)
 			if demuxer == "" {
+				log.Debug().Str("source_mime", sourceMime).Msg("No demuxer found for mime type")
+				retErr = makeErrorMessage(partID, "Failed to convert voice message: unsupported mime type")
 				return nil, fmt.Errorf("no demuxer found for mimetype %s", sourceMime)
 			}
 			destFile := dest.(*os.File)
