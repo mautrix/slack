@@ -16,7 +16,7 @@ require (
 	go.mau.fi/util v0.11.2-0.20261208005826-acd4f4cf73e2
 	golang.org/x/net v0.63.0
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.33.1-0.20261210112446-587aa9ef3d3c
+	maunium.net/go/mautrix v0.33.1-0.20261210130741-415237bb75de
 )
 
 require (
