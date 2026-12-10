@@ -405,16 +405,7 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 		}
 	}
 	if msg.ExactMessage != nil {
-		_, channelID, messageTS, ok := slackid.ParseMessageID(msg.ExactMessage.ID)
-		if !ok {
-			return errors.New("invalid message ID")
-		}
-		if threadTS != "" {
-			return wrapSlackMatrixError(s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS))
-		} else if messageTS <= s.getLastReadCache(channelID) {
-			return nil
-		}
-		return wrapSlackMatrixError(s.Client.MarkConversationContext(ctx, channelID, messageTS))
+		return s.markRead(ctx, msg, threadMsg, msg.ExactMessage, threadTS)
 	}
 	var lastMessage *database.Message
 	if threadTS != "" {
@@ -425,18 +416,40 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 	if err != nil {
 		return err
 	} else if lastMessage != nil {
-		_, channelID, messageTS, ok := slackid.ParseMessageID(lastMessage.ID)
-		if !ok {
-			return errors.New("invalid message ID")
-		}
-		if threadTS != "" {
-			return wrapSlackMatrixError(s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS))
-		} else if messageTS <= s.getLastReadCache(channelID) {
-			return nil
-		}
-		return wrapSlackMatrixError(s.Client.MarkConversationContext(ctx, channelID, messageTS))
+		return s.markRead(ctx, msg, threadMsg, lastMessage, threadTS)
 	}
 	return nil
+}
+
+func (s *SlackClient) markRead(ctx context.Context, msg *bridgev2.MatrixReadReceipt, threadMsg, target *database.Message, threadTS string) error {
+	_, channelID, messageTS, ok := slackid.ParseMessageID(target.ID)
+	if !ok {
+		return errors.New("invalid message ID")
+	}
+	var method string
+	var err error
+	if threadTS != "" {
+		method = "subscriptions.thread.mark"
+		err = s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS)
+	} else if messageTS <= s.getLastReadCache(channelID) {
+		return nil
+	} else {
+		method = "conversations.mark"
+		err = s.Client.MarkConversationContext(ctx, channelID, messageTS)
+	}
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).
+			Str("method", method).
+			Bool("thread_receipt", msg.Receipt.ThreadID != "" && msg.Receipt.ThreadID != "main").
+			Bool("thread_root_found", threadMsg != nil).
+			Bool("thread_root_is_reply", threadMsg != nil && threadMsg.ThreadRoot != "").
+			Bool("exact_message", target == msg.ExactMessage).
+			Bool("target_is_reply", target.ThreadRoot != "").
+			Bool("target_in_receipt_thread", threadMsg != nil && target.ThreadRoot != "" && target.ThreadRoot == threadMsg.ID).
+			Bool("target_is_thread_root", threadTS != "" && messageTS == threadTS).
+			Msg("Slack rejected read marker")
+	}
+	return wrapSlackMatrixError(err)
 }
 
 func (s *SlackClient) HandleRoomTag(ctx context.Context, msg *bridgev2.MatrixRoomTag) error {
