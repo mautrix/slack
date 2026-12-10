@@ -41,5 +41,6 @@ type UserLoginMetadata struct {
 
 type MessageMetadata struct {
 	CaptionMerged bool   `json:"caption_merged"`
+	IsGallery     bool   `json:"is_gallery,omitempty"`
 	LastEditTS    string `json:"last_edit_ts"`
 }

@@ -594,6 +594,18 @@ func (s *SlackClient) makeEventMeta(ctx context.Context, channelID string, chann
 	return
 }
 
+func makeFilesTransactionID(userID string, files []slack.File) networkid.TransactionID {
+	if len(files) == 1 {
+		return networkid.TransactionID(fmt.Sprintf("%s:%s", userID, files[0].ID))
+	}
+	ids := make([]string, len(files))
+	for i, file := range files {
+		ids[i] = file.ID
+	}
+	slices.Sort(ids)
+	return networkid.TransactionID(fmt.Sprintf("%s:%s", userID, strings.Join(ids, ",")))
+}
+
 func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageEvent) bridgev2.RemoteEvent {
 	meta.Type = getMessageEventType(&evt.Msg)
 	if evt.SubType == slack.MsgSubTypeMessageChanged {
@@ -625,8 +637,8 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 		ConvertMessageFunc: s.convertMessage,
 		ConvertEditFunc:    s.convertEdit,
 	}
-	if len(evt.Files) == 1 {
-		msg.TransactionID = networkid.TransactionID(fmt.Sprintf("%s:%s", evt.User, evt.Files[0].ID))
+	if len(evt.Files) > 0 {
+		msg.TransactionID = makeFilesTransactionID(evt.User, evt.Files)
 	}
 	if meta.Type == bridgev2.RemoteEventEdit {
 		msg.TargetMessage = msg.ID

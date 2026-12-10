@@ -35,6 +35,7 @@ type Config struct {
 	TeamNameTemplate    string `yaml:"team_name_template"`
 
 	CustomEmojiReactions        bool `yaml:"custom_emoji_reactions"`
+	MSC4274Galleries            bool `yaml:"msc4274_galleries"`
 	WorkspaceAvatarInRooms      bool `yaml:"workspace_avatar_in_rooms"`
 	ParticipantSyncCount        int  `yaml:"participant_sync_count"`
 	ParticipantSyncOnlyOnCreate bool `yaml:"participant_sync_only_on_create"`
@@ -131,6 +132,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "channel_name_template")
 	helper.Copy(up.Str, "team_name_template")
 	helper.Copy(up.Bool, "custom_emoji_reactions")
+	helper.Copy(up.Bool, "msc4274_galleries")
 	helper.Copy(up.Bool, "workspace_avatar_in_rooms")
 	helper.Copy(up.Int, "participant_sync_count")
 	helper.Copy(up.Bool, "participant_sync_only_on_create")
