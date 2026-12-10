@@ -410,7 +410,7 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 			return errors.New("invalid message ID")
 		}
 		if threadTS != "" {
-			return wrapSlackMatrixError(s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS))
+			return s.markThreadRead(ctx, channelID, threadTS, messageTS)
 		} else if messageTS <= s.getLastReadCache(channelID) {
 			return nil
 		}
@@ -430,13 +430,25 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 			return errors.New("invalid message ID")
 		}
 		if threadTS != "" {
-			return wrapSlackMatrixError(s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS))
+			return s.markThreadRead(ctx, channelID, threadTS, messageTS)
 		} else if messageTS <= s.getLastReadCache(channelID) {
 			return nil
 		}
 		return wrapSlackMatrixError(s.Client.MarkConversationContext(ctx, channelID, messageTS))
 	}
 	return nil
+}
+
+func (s *SlackClient) markThreadRead(ctx context.Context, channelID, threadTS, messageTS string) error {
+	err := s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS)
+	if slackAPIErrorCode(err) == "message_not_found" {
+		zerolog.Ctx(ctx).Debug().Err(err).
+			Str("channel_id", channelID).
+			Str("thread_ts", threadTS).
+			Msg("Ignoring thread read receipt for unsubscribed or unknown Slack thread")
+		return nil
+	}
+	return wrapSlackMatrixError(err)
 }
 
 func (s *SlackClient) HandleRoomTag(ctx context.Context, msg *bridgev2.MatrixRoomTag) error {
