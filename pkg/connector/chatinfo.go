@@ -709,13 +709,14 @@ func (s *SlackClient) getUserInfo(ctx context.Context, ghost *bridgev2.Ghost, al
 		return nil, nil
 	}
 	meta := ghost.Metadata.(*slackid.GhostMetadata)
-	if time.Since(meta.LastSync.Time) < MinGhostSyncInterval {
-		return nil, nil
-	}
 	_, userID := slackid.ParseUserID(ghost.ID)
 	if userID == "" {
 		return nil, nil
-	} else if s.Client == nil {
+	}
+	if time.Since(meta.LastSync.Time) < MinGhostSyncInterval && (ghost.Name != "" || !allowQueue || userID[0] == 'B') {
+		return nil, nil
+	}
+	if s.Client == nil {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
 	// Don't batch-queue B-prefix bot IDs: GetUsersCacheContext is a users-only API
