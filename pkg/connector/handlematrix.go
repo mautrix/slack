@@ -420,7 +420,7 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 	if threadTS != "" {
 		lastMessage, err = s.UserLogin.Bridge.DB.Message.GetLastPartAtOrBeforeTimeInThread(ctx, msg.Portal.PortalKey, threadMsg.ID, msg.ReadUpTo)
 	} else {
-		lastMessage, err = s.UserLogin.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, msg.ReadUpTo)
+		lastMessage, err = s.UserLogin.Bridge.DB.Message.GetLastNonThreadPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, msg.ReadUpTo)
 	}
 	if err != nil {
 		return err
@@ -497,7 +497,7 @@ func (s *SlackClient) HandleMarkedUnread(ctx context.Context, msg *bridgev2.Matr
 	}
 	lastRead := s.getLastReadCache(channelID)
 	if !msg.Content.Unread {
-		lastMessage, err := s.UserLogin.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, time.Now())
+		lastMessage, err := s.UserLogin.Bridge.DB.Message.GetLastNonThreadPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, time.Now())
 		if err != nil {
 			return err
 		} else if lastMessage == nil {
