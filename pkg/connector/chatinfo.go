@@ -695,6 +695,7 @@ func (s *SlackClient) fetchUserInfo(ctx context.Context, userID string, lastUpda
 }
 
 const MinGhostSyncInterval = 4 * time.Hour
+const MinNamelessGhostSyncInterval = 5 * time.Minute
 
 func (s *SlackClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
 	return s.getUserInfo(ctx, ghost, true)
@@ -713,7 +714,11 @@ func (s *SlackClient) getUserInfo(ctx context.Context, ghost *bridgev2.Ghost, al
 	if userID == "" {
 		return nil, nil
 	}
-	if time.Since(meta.LastSync.Time) < MinGhostSyncInterval && (ghost.Name != "" || !allowQueue || userID[0] == 'B') {
+	minInterval := MinGhostSyncInterval
+	if ghost.Name == "" && allowQueue && userID[0] != 'B' {
+		minInterval = MinNamelessGhostSyncInterval
+	}
+	if time.Since(meta.LastSync.Time) < minInterval {
 		return nil, nil
 	}
 	if s.Client == nil {
