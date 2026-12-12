@@ -675,10 +675,11 @@ func (s *SlackClient) fetchUserInfo(ctx context.Context, userID string, lastUpda
 		if infos != nil {
 			var ok bool
 			info, ok = infos[userID]
-			if !ok {
+			if !ok && ghost.Name == "" {
 				info, err = s.Client.GetUserInfoContext(ctx, userID)
+				ok = err == nil
 			}
-			if err != nil {
+			if !ok {
 				zerolog.Ctx(ctx).Debug().Err(err).Str("user_id", userID).Msg("User not found, not retrying until next sync interval")
 				return &bridgev2.UserInfo{
 					ExtraUpdates: func(ctx context.Context, ghost *bridgev2.Ghost) bool {
