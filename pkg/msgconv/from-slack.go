@@ -492,7 +492,11 @@ func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridg
 			MimeType:        content.Info.MimeType,
 		}
 		if url != "" {
-			err = client.GetFileContext(ctx, url, &doctypeCheckingWriteProxy{Writer: dest, isStart: true})
+			var target io.Writer = dest
+			if file.Filetype != "html" && !strings.HasPrefix(file.Mimetype, "text/html") {
+				target = &doctypeCheckingWriteProxy{Writer: dest, isStart: true}
+			}
+			err = client.GetFileContext(ctx, url, target)
 			if errors.Is(err, errHTMLFile) {
 				log.Warn().Msg("Received HTML file from Slack, retrying in 5 seconds")
 				select {
