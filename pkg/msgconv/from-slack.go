@@ -500,7 +500,7 @@ func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridg
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
-				err = client.GetFileContext(ctx, url, dest)
+				err = client.GetFileContext(ctx, url, &doctypeCheckingWriteProxy{Writer: dest, isStart: true})
 			}
 		} else if file.PermalinkPublic != "" {
 			var req *http.Request
