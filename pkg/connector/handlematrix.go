@@ -112,26 +112,26 @@ func (s *SlackClient) sendToSlack(
 			_, timestamp, err = s.Client.PostMessageContext(ctx, channelID, conv.FallbackSendReq)
 		}
 		return timestamp, err
-	} else if conv.FileUpload != nil {
-		log.Debug().Msg("Uploading attachment to Slack")
-		file, err := s.Client.UploadFileContext(ctx, *conv.FileUpload)
+	} else if conv.FileComplete != nil {
+		log.Debug().Int("file_count", len(conv.FileComplete.Files)).Msg("Completing attachment upload to Slack")
+		resp, err := s.Client.CompleteUploadExternalContext(ctx, *conv.FileComplete)
 		if err != nil {
-			log.Err(err).Msg("Failed to upload attachment to Slack")
+			log.Err(err).Msg("Failed to complete attachment upload to Slack")
 			return "", err
 		}
-		s.waitForFileCreated(ctx, file.ID)
-		var shareInfo slack.ShareFileInfo
-		// Slack puts the channel message info after uploading a file in either file.shares.private or file.shares.public
-		if info, found := file.Shares.Private[channelID]; found && len(info) > 0 {
-			shareInfo = info[0]
-		} else if info, found = file.Shares.Public[channelID]; found && len(info) > 0 {
-			shareInfo = info[0]
+		for _, file := range resp.Files {
+			s.waitForFileCreated(ctx, file.ID)
 		}
-		if shareInfo.Ts != "" {
-			return shareInfo.Ts, nil
+		for _, file := range resp.Files {
+			// Slack puts the channel message info after uploading a file in either file.shares.private or file.shares.public
+			if info, found := file.Shares.Private[channelID]; found && len(info) > 0 && info[0].Ts != "" {
+				return info[0].Ts, nil
+			} else if info, found = file.Shares.Public[channelID]; found && len(info) > 0 && info[0].Ts != "" {
+				return info[0].Ts, nil
+			}
 		}
-		if msg != nil {
-			msg.AddPendingToSave(nil, networkid.TransactionID(fmt.Sprintf("%s:%s", s.UserID, file.ID)), nil)
+		if msg != nil && len(resp.Files) > 0 {
+			msg.AddPendingToSave(nil, makeFilesTransactionID(s.UserID, resp.Files), nil)
 		}
 		return "", nil
 	} else if conv.FileShare != nil {
