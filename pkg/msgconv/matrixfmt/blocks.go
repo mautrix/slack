@@ -46,6 +46,10 @@ type Context struct {
 	Link     string
 
 	PreserveWhitespace bool
+
+	// Tables is set when HTML tables may become native Slack table blocks (see ParseBlocks).
+	// When nil, every table is rendered as an aligned code block.
+	Tables *TableBudget
 }
 
 func (ctx Context) WithTag(tag string) Context {
@@ -264,6 +268,8 @@ func (parser *HTMLParser) tagToElement(node *html.Node, ctx Context) ([]slack.Ri
 		return []slack.RichTextSectionElement{slack.NewRichTextSectionTextElement("\n", ctx.StylePtr())}, nil
 	case "hr":
 		return nil, []slack.RichTextElement{slack.NewRichTextSection(slack.NewRichTextSectionTextElement("---", ctx.StylePtr()))}
+	case "table":
+		return nil, parser.tableToElements(node, ctx)
 	case "b", "strong", "i", "em", "s", "strike", "del", "u", "ins", "tt", "code", "a", "span", "font":
 		ctx = parser.applyBasicFormat(node, ctx)
 		return parser.nodeAndSiblingsToElement(node.FirstChild, ctx)
@@ -370,7 +376,7 @@ const SlackApprovedTLDs = "com|net|org|edu|gov|info|biz|int|dev|" +
 	"vn|vu|wf|ws|ye|yt|za|zm|zw"
 const URLWithProtocolPattern = `https?://[^\s/_*]+(?:/\S*)?`
 const URLWithoutProtocolPattern = `[^\s/_*:]+\.(?:` + SlackApprovedTLDs + `)(?:/\S*)?`
-const RoomPattern = `@room`
+const RoomPattern = `@(?:room|here|channel|everyone)`
 
 var URLOrRoomRegex = regexp.MustCompile(fmt.Sprintf("%s|%s|%s", URLWithProtocolPattern, URLWithoutProtocolPattern, RoomPattern))
 var URLRegex = regexp.MustCompile(fmt.Sprintf("%s|%s", URLWithProtocolPattern, URLWithoutProtocolPattern))
@@ -404,6 +410,8 @@ func (parser *HTMLParser) textToElements(text string, ctx Context) []slack.RichT
 		}
 		if part == "@room" {
 			elems = append(elems, slack.NewRichTextSectionBroadcastElement(slack.RichTextBroadcastRangeChannel))
+		} else if part == "@here" || part == "@channel" || part == "@everyone" {
+			elems = append(elems, slack.NewRichTextSectionBroadcastElement(slack.RichTextBroadcastRange(part[1:])))
 		} else if parsedMatrix, _ := id.ParseMatrixURIOrMatrixToURL(part); parsedMatrix != nil && parsedMatrix.Sigil1 == '!' && parsedMatrix.Sigil2 == '$' {
 			elems = append(elems, parser.textToElement(part, ctx.WithLink(part)))
 		} else if strings.HasPrefix(part, "http://") || strings.HasPrefix(part, "https://") {
@@ -504,4 +512,20 @@ func (parser *HTMLParser) Parse(ctx context.Context, htmlData string, mentions *
 	}
 	node, _ := html.Parse(strings.NewReader(htmlData))
 	return parser.nodeToBlock(node, formatCtx)
+}
+
+// ParseBlocks converts Matrix HTML into Slack blocks. It works like Parse, but the first
+// top-level table that fits Slack's limits becomes a native table block, placed between
+// the rich text blocks of the content around it. Other tables are rendered as aligned
+// code blocks inside the rich text, like Parse does.
+func (parser *HTMLParser) ParseBlocks(ctx context.Context, htmlData string, mentions *event.Mentions, portal *bridgev2.Portal) []slack.Block {
+	formatCtx := Context{
+		Ctx:      ctx,
+		TagStack: make(format.TagStack, 0, 4),
+		Portal:   portal,
+		Mentions: mentions,
+		Tables:   &TableBudget{},
+	}
+	node, _ := html.Parse(strings.NewReader(htmlData))
+	return splitTableBlocks(parser.nodeToBlock(node, formatCtx))
 }

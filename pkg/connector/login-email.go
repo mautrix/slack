@@ -179,7 +179,7 @@ func (s *SlackEmailLogin) submitCode(ctx context.Context, input map[string]strin
 		switch slackAPIErrorCode(err) {
 		case "invalid_code", "invalid_email_code", "code_already_used", "failed":
 			return slackEmailCodeStep(msgStepEmailCodeRejected.Message()), nil
-		case "expired_code", "code_expired":
+		case "expired_code", "code_expired", "expired":
 			s.email = ""
 			s.captcha = nil
 			return slackEmailStep(msgStepEmailCodeExpired.Message()), nil

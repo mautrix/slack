@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -301,6 +302,12 @@ func (s *SlackClient) wrapChatInfo(ctx context.Context, info *slack.Channel, isN
 	default:
 		return nil, fmt.Errorf("unrecognized channel type")
 	}
+	if s.starredChannels.Has(info.ID) {
+		if userLocal == nil {
+			userLocal = &bridgev2.UserLocalPortalInfo{}
+		}
+		userLocal.Tag = ptr.Ptr(event.RoomTagFavourite)
+	}
 	if s.Main.Config.WorkspaceAvatarInRooms && (roomType == database.RoomTypeDefault || roomType == database.RoomTypeGroupDM) {
 		avatar = &bridgev2.Avatar{
 			ID:     s.TeamPortal.AvatarID,
@@ -321,7 +328,13 @@ func (s *SlackClient) wrapChatInfo(ctx context.Context, info *slack.Channel, isN
 			topicLevel = 50
 		}
 	}
+	var eventsDefault int
+	if info.IsArchived && s.Main.br.Matrix.GetCapabilities().BatchSending {
+		eventsDefault = 100
+		topicLevel = 100
+	}
 	members.PowerLevels = &bridgev2.PowerLevelOverrides{
+		EventsDefault: &eventsDefault,
 		Events: map[event.Type]int{
 			event.StateTopic: topicLevel,
 		},
@@ -416,6 +429,17 @@ func (s *SlackClient) fetchChatInfo(ctx context.Context, channelID string, isNew
 	return s.wrapChatInfo(ctx, info, isNew)
 }
 
+func (s *SlackClient) resyncChatInfo(ctx context.Context, portal *bridgev2.Portal) {
+	_, channelID := slackid.ParsePortalID(portal.ID)
+	s.invalidateChatInfoCache(channelID)
+	info, err := s.GetChatInfo(ctx, portal)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to resync chat info")
+		return
+	}
+	portal.UpdateInfo(ctx, info, s.UserLogin, nil, time.Time{})
+}
+
 func (s *SlackClient) getTeamInfo() *bridgev2.ChatInfo {
 	name := s.Main.Config.FormatTeamName(&s.BootResp.Team.TeamInfo)
 	avatarURL, _ := s.BootResp.Team.Icon["image_230"].(string)
@@ -465,6 +489,31 @@ func (s *SlackClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) 
 	}
 }
 
+const gravatarAvatarIDPrefix = "gravatar:"
+
+var legacyGravatarAvatarID = regexp.MustCompile(`^(T[A-Z0-9]+-)?g[0-9a-z]+$`)
+
+func isGravatarURL(avatarURL string) bool {
+	parsed, err := url.Parse(avatarURL)
+	return err == nil && (parsed.Hostname() == "gravatar.com" || strings.HasSuffix(parsed.Hostname(), ".gravatar.com"))
+}
+
+func gravatarBucket() string {
+	return time.Now().UTC().Format(time.DateOnly)
+}
+
+func makeGravatarAvatarID(slackAvatarID string) string {
+	return gravatarAvatarIDPrefix + slackAvatarID + ":" + gravatarBucket()
+}
+
+func gravatarRecheckDue(avatarID networkid.AvatarID) bool {
+	id := string(avatarID)
+	if strings.HasPrefix(id, gravatarAvatarIDPrefix) {
+		return !strings.HasSuffix(id, ":"+gravatarBucket())
+	}
+	return legacyGravatarAvatarID.MatchString(id) || isGravatarURL(id)
+}
+
 func (s *SlackClient) makeAvatar(avatarURL, slackAvatarHash string) *bridgev2.Avatar {
 	avatarID := networkid.AvatarID(slackAvatarHash)
 	if avatarID == "" {
@@ -510,10 +559,15 @@ func (s *SlackClient) wrapUserInfo(userID string, info *slack.User, botInfo *sla
 		if teamID != s.TeamID && avatarID != "" {
 			avatarID = teamID + "-" + avatarID
 		}
+		// Slack's avatar hash for Gravatar-backed avatars doesn't change when the Gravatar image does
+		isGravatar := isGravatarURL(avatarURL)
+		if isGravatar {
+			avatarID = makeGravatarAvatarID(cmp.Or(avatarID, avatarURL))
+		}
 		avatar = s.makeAvatar(avatarURL, avatarID)
 		// Optimization to avoid updating legacy avatars
 		oldAvatarID := string(ghost.AvatarID)
-		if strings.HasPrefix(oldAvatarID, "https://") && (oldAvatarID == avatarURL || strings.Contains(oldAvatarID, info.Profile.AvatarHash)) {
+		if !isGravatar && strings.HasPrefix(oldAvatarID, "https://") && (oldAvatarID == avatarURL || strings.Contains(oldAvatarID, info.Profile.AvatarHash)) {
 			extraUpdateAvatarID = avatar.ID
 			avatar = nil
 		}
@@ -558,6 +612,9 @@ func (s *SlackClient) syncManyUsers(ctx context.Context, ghosts map[string]*brid
 		meta := ghost.Metadata.(*slackid.GhostMetadata)
 		_, userID := slackid.ParseUserID(ghost.ID)
 		params.UpdatedIDs[userID] = meta.SlackUpdatedTS
+		if gravatarRecheckDue(ghost.AvatarID) {
+			params.UpdatedIDs[userID] = 0
+		}
 	}
 	zerolog.Ctx(ctx).Debug().Any("request_map", params.UpdatedIDs).Msg("Requesting user info")
 	infos, err := s.Client.GetUsersCacheContext(ctx, s.TeamID, params)
@@ -618,8 +675,18 @@ func (s *SlackClient) fetchUserInfo(ctx context.Context, userID string, lastUpda
 		if infos != nil {
 			var ok bool
 			info, ok = infos[userID]
+			if !ok && ghost.Name == "" {
+				info, err = s.Client.GetUserInfoContext(ctx, userID)
+				ok = err == nil
+			}
 			if !ok {
-				return nil, nil
+				zerolog.Ctx(ctx).Debug().Err(err).Str("user_id", userID).Msg("User not found, not retrying until next sync interval")
+				return &bridgev2.UserInfo{
+					ExtraUpdates: func(ctx context.Context, ghost *bridgev2.Ghost) bool {
+						ghost.Metadata.(*slackid.GhostMetadata).LastSync = jsontime.UnixNow()
+						return true
+					},
+				}, nil
 			}
 		}
 	} else {
@@ -632,24 +699,38 @@ func (s *SlackClient) fetchUserInfo(ctx context.Context, userID string, lastUpda
 }
 
 const MinGhostSyncInterval = 4 * time.Hour
+const MinNamelessGhostSyncInterval = 5 * time.Minute
 
 func (s *SlackClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
+	return s.getUserInfo(ctx, ghost, true)
+}
+
+func (s *SlackClient) GetUserInfoForMention(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
+	return s.getUserInfo(ctx, ghost, false)
+}
+
+func (s *SlackClient) getUserInfo(ctx context.Context, ghost *bridgev2.Ghost, allowQueue bool) (*bridgev2.UserInfo, error) {
 	if ghost.ID == "" {
 		return nil, nil
 	}
 	meta := ghost.Metadata.(*slackid.GhostMetadata)
-	if time.Since(meta.LastSync.Time) < MinGhostSyncInterval {
-		return nil, nil
-	}
 	_, userID := slackid.ParseUserID(ghost.ID)
 	if userID == "" {
 		return nil, nil
-	} else if s.Client == nil {
+	}
+	minInterval := MinGhostSyncInterval
+	if ghost.Name == "" && allowQueue && userID[0] != 'B' {
+		minInterval = MinNamelessGhostSyncInterval
+	}
+	if time.Since(meta.LastSync.Time) < minInterval {
+		return nil, nil
+	}
+	if s.Client == nil {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
 	// Don't batch-queue B-prefix bot IDs: GetUsersCacheContext is a users-only API
 	// that silently ignores them, so they must go through fetchUserInfo → GetBotInfoContext.
-	if s.IsRealUser && userID[0] != 'B' && (ghost.Name != "" || time.Since(s.initialConnect) < 1*time.Minute) {
+	if allowQueue && s.IsRealUser && userID[0] != 'B' && (ghost.Name != "" || time.Since(s.initialConnect) < 1*time.Minute) {
 		s.userResyncQueue <- ghost
 		return nil, nil
 	}

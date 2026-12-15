@@ -37,14 +37,16 @@ import (
 )
 
 var (
-	_ bridgev2.EditHandlingNetworkAPI        = (*SlackClient)(nil)
-	_ bridgev2.RedactionHandlingNetworkAPI   = (*SlackClient)(nil)
-	_ bridgev2.ReactionHandlingNetworkAPI    = (*SlackClient)(nil)
-	_ bridgev2.ReadReceiptHandlingNetworkAPI = (*SlackClient)(nil)
-	_ bridgev2.TypingHandlingNetworkAPI      = (*SlackClient)(nil)
-	_ bridgev2.RoomNameHandlingNetworkAPI    = (*SlackClient)(nil)
-	_ bridgev2.RoomTopicHandlingNetworkAPI   = (*SlackClient)(nil)
-	_ bridgev2.MembershipHandlingNetworkAPI  = (*SlackClient)(nil)
+	_ bridgev2.EditHandlingNetworkAPI         = (*SlackClient)(nil)
+	_ bridgev2.RedactionHandlingNetworkAPI    = (*SlackClient)(nil)
+	_ bridgev2.ReactionHandlingNetworkAPI     = (*SlackClient)(nil)
+	_ bridgev2.ReadReceiptHandlingNetworkAPI  = (*SlackClient)(nil)
+	_ bridgev2.TypingHandlingNetworkAPI       = (*SlackClient)(nil)
+	_ bridgev2.MarkedUnreadHandlingNetworkAPI = (*SlackClient)(nil)
+	_ bridgev2.TagHandlingNetworkAPI          = (*SlackClient)(nil)
+	_ bridgev2.RoomNameHandlingNetworkAPI     = (*SlackClient)(nil)
+	_ bridgev2.RoomTopicHandlingNetworkAPI    = (*SlackClient)(nil)
+	_ bridgev2.MembershipHandlingNetworkAPI   = (*SlackClient)(nil)
 )
 
 func (s *SlackClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
@@ -105,6 +107,10 @@ func (s *SlackClient) sendToSlack(
 	if conv.SendReq != nil {
 		log.Debug().Msg("Sending message to Slack")
 		_, timestamp, err := s.Client.PostMessageContext(ctx, channelID, conv.SendReq)
+		if err != nil && conv.FallbackSendReq != nil && isBlocksError(err) {
+			log.Warn().Err(err).Msg("Slack rejected the message with native tables, retrying with the tables as code blocks")
+			_, timestamp, err = s.Client.PostMessageContext(ctx, channelID, conv.FallbackSendReq)
+		}
 		return timestamp, err
 	} else if conv.FileUpload != nil {
 		log.Debug().Msg("Uploading attachment to Slack")
@@ -147,6 +153,15 @@ func (s *SlackClient) sendToSlack(
 			WithErrorReason(event.MessageStatusUnsupported).
 			WithStatus(event.MessageStatusFail)
 	}
+}
+
+// isBlocksError reports whether Slack rejected a message because of its blocks.
+func isBlocksError(err error) bool {
+	var slackErr slack.SlackErrorResponse
+	if !errors.As(err, &slackErr) {
+		return false
+	}
+	return strings.HasPrefix(slackErr.Err, "invalid_blocks") || strings.Contains(slackErr.Err, "blocks_too_long") || slackErr.Err == "too_many_blocks"
 }
 
 func (s *SlackClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixEdit) error {
@@ -395,7 +410,9 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 			return errors.New("invalid message ID")
 		}
 		if threadTS != "" {
-			return wrapSlackMatrixError(s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS))
+			return s.markThreadRead(ctx, channelID, threadTS, messageTS)
+		} else if messageTS <= s.getLastReadCache(channelID) {
+			return nil
 		}
 		return wrapSlackMatrixError(s.Client.MarkConversationContext(ctx, channelID, messageTS))
 	}
@@ -403,7 +420,7 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 	if threadTS != "" {
 		lastMessage, err = s.UserLogin.Bridge.DB.Message.GetLastPartAtOrBeforeTimeInThread(ctx, msg.Portal.PortalKey, threadMsg.ID, msg.ReadUpTo)
 	} else {
-		lastMessage, err = s.UserLogin.Bridge.DB.Message.GetLastPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, msg.ReadUpTo)
+		lastMessage, err = s.UserLogin.Bridge.DB.Message.GetLastNonThreadPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, msg.ReadUpTo)
 	}
 	if err != nil {
 		return err
@@ -413,11 +430,99 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
 			return errors.New("invalid message ID")
 		}
 		if threadTS != "" {
-			return wrapSlackMatrixError(s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS))
+			return s.markThreadRead(ctx, channelID, threadTS, messageTS)
+		} else if messageTS <= s.getLastReadCache(channelID) {
+			return nil
 		}
 		return wrapSlackMatrixError(s.Client.MarkConversationContext(ctx, channelID, messageTS))
 	}
 	return nil
+}
+
+func (s *SlackClient) markThreadRead(ctx context.Context, channelID, threadTS, messageTS string) error {
+	err := s.Client.MarkThreadContext(ctx, channelID, threadTS, messageTS)
+	if slackAPIErrorCode(err) == "message_not_found" {
+		zerolog.Ctx(ctx).Debug().Err(err).
+			Str("channel_id", channelID).
+			Str("thread_ts", threadTS).
+			Msg("Ignoring thread read receipt for unsubscribed or unknown Slack thread")
+		return nil
+	}
+	return wrapSlackMatrixError(err)
+}
+
+func (s *SlackClient) HandleRoomTag(ctx context.Context, msg *bridgev2.MatrixRoomTag) error {
+	if s.Client == nil {
+		return bridgev2.ErrNotLoggedIn
+	} else if !s.IsRealUser {
+		return nil
+	}
+	_, channelID := slackid.ParsePortalID(msg.Portal.ID)
+	if channelID == "" {
+		return errors.New("invalid channel ID")
+	}
+	_, favourite := msg.Content.Tags[event.RoomTagFavourite]
+	if msg.PrevContent != nil {
+		if _, wasFavourite := msg.PrevContent.Tags[event.RoomTagFavourite]; wasFavourite == favourite {
+			return nil
+		}
+	}
+	if favourite {
+		if !s.starredChannels.Add(channelID) {
+			return nil
+		} else if err := s.Client.AddStarContext(ctx, channelID, slack.ItemRef{}); err != nil {
+			s.starredChannels.Remove(channelID)
+			return wrapSlackMatrixError(err)
+		}
+	} else {
+		if !s.starredChannels.Pop(channelID) {
+			return nil
+		} else if err := s.Client.RemoveStarContext(ctx, channelID, slack.ItemRef{}); err != nil {
+			s.starredChannels.Add(channelID)
+			return wrapSlackMatrixError(err)
+		}
+	}
+	return nil
+}
+
+func (s *SlackClient) HandleMarkedUnread(ctx context.Context, msg *bridgev2.MatrixMarkedUnread) error {
+	if s.Client == nil {
+		return bridgev2.ErrNotLoggedIn
+	} else if !s.IsRealUser {
+		return nil
+	}
+	_, channelID := slackid.ParsePortalID(msg.Portal.ID)
+	if channelID == "" {
+		return errors.New("invalid channel ID")
+	}
+	lastRead := s.getLastReadCache(channelID)
+	if !msg.Content.Unread {
+		lastMessage, err := s.UserLogin.Bridge.DB.Message.GetLastNonThreadPartAtOrBeforeTime(ctx, msg.Portal.PortalKey, time.Now())
+		if err != nil {
+			return err
+		} else if lastMessage == nil {
+			return nil
+		}
+		_, _, messageTS, ok := slackid.ParseMessageID(lastMessage.ID)
+		if !ok || messageTS <= lastRead {
+			return nil
+		}
+		return wrapSlackMatrixError(s.Client.MarkConversationContext(ctx, channelID, messageTS))
+	}
+	resp, err := s.Client.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
+		ChannelID: channelID,
+		Limit:     2,
+	})
+	if err != nil {
+		return wrapSlackMatrixError(err)
+	} else if len(resp.Messages) == 0 || (lastRead != "" && lastRead < resp.Messages[0].Timestamp) {
+		return nil
+	}
+	markTS := "0"
+	if len(resp.Messages) > 1 {
+		markTS = resp.Messages[1].Timestamp
+	}
+	return wrapSlackMatrixError(s.Client.MarkConversationContext(ctx, channelID, markTS))
 }
 
 func (s *SlackClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.MatrixTyping) error {
