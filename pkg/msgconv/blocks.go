@@ -359,20 +359,20 @@ func (mc *MessageConverter) renderRichTextSectionElements(
 				codepoints := strings.Split(e.Unicode, "-")
 				for _, codepoint := range codepoints {
 					codepointInt, _ := strconv.ParseInt(codepoint, 16, 32)
-					htmlText.WriteRune(rune(codepointInt))
+					htmlText.WriteString(html.EscapeString(string(rune(codepointInt))))
 				}
 			} else {
 				sc := ctx.Value(contextKeySource).(*bridgev2.UserLogin).Client.(SlackClientProvider)
 				emoji, isImage := sc.GetEmoji(ctx, e.Name)
 				if isImage {
-					htmlText.WriteString(fmt.Sprintf(`<img data-mx-emoticon src="%[1]s" alt=":%[2]s:" title=":%[2]s:" height="32"/>`, emoji, e.Name))
+					htmlText.WriteString(fmt.Sprintf(`<img data-mx-emoticon src="%[1]s" alt=":%[2]s:" title=":%[2]s:" height="32"/>`, html.EscapeString(emoji), html.EscapeString(e.Name)))
 				} else {
-					htmlText.WriteString(emoji)
+					htmlText.WriteString(html.EscapeString(emoji))
 				}
 			}
 			closingTags(&htmlText, e.Style)
 		case *slack.RichTextSectionColorElement:
-			htmlText.WriteString(e.Value)
+			htmlText.WriteString(html.EscapeString(e.Value))
 		case *slack.RichTextSectionDateElement:
 			mrkdwn.DateToHTML(&htmlText, e.Timestamp.Time(), e.Format, ptr.Val(e.URL))
 		case *slack.RichTextSectionMessageMentionElement:
@@ -639,7 +639,7 @@ func (mc *MessageConverter) renderSlackRichTextElement(ctx context.Context, numE
 		panic("renderSlackRichTextElement should not be called with RichTextList")
 	default:
 		zerolog.Ctx(ctx).Debug().Type("element_type", e).Msg("Unsupported Slack rich text element")
-		return fmt.Sprintf("<i>Unsupported section %s in Slack text.</i>", e.RichTextElementType())
+		return fmt.Sprintf("<i>Unsupported section %s in Slack text.</i>", html.EscapeString(string(e.RichTextElementType())))
 	}
 }
 
