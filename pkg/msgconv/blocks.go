@@ -790,7 +790,7 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 			for _, message_block := range attachment.MessageBlocks {
 				renderedAttachment := mc.blocksToHTML(ctx, message_block.Message.Blocks, true, mentions)
 				htmlText.WriteString(fmt.Sprintf("<blockquote><b>%s</b><br>%s<a href=\"%s\"><i>%s</i></a><br></blockquote>",
-					attachment.AuthorName, renderedAttachment, attachment.FromURL, attachment.Footer))
+					html.EscapeString(attachment.AuthorName), renderedAttachment, html.EscapeString(attachment.FromURL), html.EscapeString(attachment.Footer)))
 			}
 			if htmlText.Len() == startLen {
 				if fallback := mc.renderMessageUnfurlFallback(ctx, attachment, mentions); fallback != "" {
@@ -818,7 +818,7 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 						fieldBody += "<tr>"
 					}
 					fieldBody += fmt.Sprintf("<td><strong>%s</strong><br>%s</td>",
-						field.Title, mc.mrkdwnToMatrixHtml(ctx, field.Value, mentions))
+						html.EscapeString(field.Title), mc.mrkdwnToMatrixHtml(ctx, field.Value, mentions))
 					short = !short && field.Short
 					if !short {
 						fieldBody += "</tr>"
