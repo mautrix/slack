@@ -116,38 +116,139 @@ func (s *SlackClient) GetChannelInfoForMention(ctx context.Context, channelID st
 
 const userGroupInfoCacheExpiry = 8 * time.Hour
 const userGroupInfoRetryInterval = 15 * time.Minute
+const maxUserGroupCacheSize = 512
+
+func isAccountUserGroupError(err error) bool {
+	switch slackAPIErrorCode(err) {
+	case "missing_scope", "access_denied", "no_permission", "enterprise_is_restricted", "user_is_restricted":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPermanentUserGroupListError(err error) bool {
+	if isAccountUserGroupError(err) {
+		return true
+	}
+	switch slackAPIErrorCode(err) {
+	case "invalid_arguments", "missing_argument":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *SlackClient) setUserGroupCacheEntry(userGroupID, name string, users []string, ttl time.Duration) *userGroupCacheEntry {
+	now := time.Now()
+	if s.userGroupInfoCache == nil {
+		s.userGroupInfoCache = make(map[string]*userGroupCacheEntry)
+	} else {
+		for id, existing := range s.userGroupInfoCache {
+			if !now.Before(existing.expiresAt) {
+				delete(s.userGroupInfoCache, id)
+			}
+		}
+		if _, exists := s.userGroupInfoCache[userGroupID]; !exists && len(s.userGroupInfoCache) >= maxUserGroupCacheSize {
+			clear(s.userGroupInfoCache)
+		}
+	}
+	entry := &userGroupCacheEntry{
+		name:      name,
+		users:     users,
+		expiresAt: now.Add(ttl),
+	}
+	s.userGroupInfoCache[userGroupID] = entry
+	return entry
+}
 
 func (s *SlackClient) GetUserGroupInfoForMention(ctx context.Context, userGroupID string) (name string, users []string, err error) {
 	s.userGroupInfoCacheLock.Lock()
 	defer s.userGroupInfoCacheLock.Unlock()
 
 	name = userGroupID
+	if userGroupID == "" {
+		return
+	}
+	if s.IsRealUser && s.isEnterprise() {
+		entry := s.userGroupInfoCache[userGroupID]
+		if entry != nil && time.Now().Before(entry.expiresAt) {
+			return entry.name, entry.users, nil
+		}
+		if time.Now().Before(s.userGroupBackoffUntil) {
+			return
+		}
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		var groups []slack.UserGroup
+		groups, err = s.Client.GetSubteamInfoContext(
+			ctx,
+			userGroupID,
+			slack.GetUserGroupsOptionIncludeDisabled(true),
+			slack.GetUserGroupsOptionIncludeUsers(true),
+		)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			errCode := slackAPIErrorCode(err)
+			if errCode == "subteam_not_found" {
+				s.setUserGroupCacheEntry(userGroupID, userGroupID, nil, userGroupInfoCacheExpiry)
+				return userGroupID, nil, nil
+			}
+			if isAccountUserGroupError(err) {
+				s.userGroupBackoffUntil = time.Now().Add(24 * time.Hour)
+			} else if errCode == "invalid_arguments" {
+				s.setUserGroupCacheEntry(userGroupID, userGroupID, nil, userGroupInfoCacheExpiry)
+			} else if entry != nil {
+				entry.expiresAt = time.Now().Add(userGroupInfoRetryInterval)
+				return entry.name, entry.users, err
+			} else {
+				s.setUserGroupCacheEntry(userGroupID, userGroupID, nil, userGroupInfoRetryInterval)
+			}
+			return
+		}
+		for _, group := range groups {
+			resolved := s.setUserGroupCacheEntry(group.ID, cmp.Or(group.Handle, group.ID), group.Users, userGroupInfoCacheExpiry)
+			if group.ID == userGroupID {
+				entry = resolved
+			}
+		}
+		if entry == nil || !time.Now().Before(entry.expiresAt) {
+			s.setUserGroupCacheEntry(userGroupID, userGroupID, nil, userGroupInfoCacheExpiry)
+			return
+		}
+		return entry.name, entry.users, nil
+	}
+
 	entry, found := s.userGroupInfoCache[userGroupID]
 	cacheExpired := time.Since(s.userGroupInfoCacheTS) >= userGroupInfoCacheExpiry
-	canRetry := time.Since(s.userGroupInfoCacheTS) >= userGroupInfoRetryInterval
+	canRetry := time.Since(s.userGroupInfoCacheTS) >= userGroupInfoRetryInterval && !time.Now().Before(s.userGroupBackoffUntil)
 	if (!found || cacheExpired) && canRetry {
 		if err = ctx.Err(); err != nil {
 			return
 		}
 		s.userGroupInfoCacheTS = time.Now()
-		var groups []slack.UserGroup
-		groups, err = s.Client.GetUserGroupsContext(
-			ctx,
-			slack.GetUserGroupsOptionTeamID(s.TeamID),
+		opts := []slack.GetUserGroupsOption{
 			slack.GetUserGroupsOptionIncludeDisabled(true),
 			slack.GetUserGroupsOptionIncludeUsers(true),
-		)
+		}
+		if !s.isEnterprise() {
+			opts = append(opts, slack.GetUserGroupsOptionTeamID(s.TeamID))
+		}
+		var groups []slack.UserGroup
+		groups, err = s.Client.GetUserGroupsContext(ctx, opts...)
 		if err != nil {
-			var slackErr slack.SlackErrorResponse
-			if errors.As(err, &slackErr) && (slackErr.Err == "missing_scope" || slackErr.Err == "access_denied" || slackErr.Err == "no_permission" || slackErr.Err == "enterprise_is_restricted") {
-				s.userGroupInfoCacheTS = time.Now().Add(24 * time.Hour)
+			if isPermanentUserGroupListError(err) {
+				s.userGroupBackoffUntil = time.Now().Add(24 * time.Hour)
 			}
 			return
 		}
 		cache := make(map[string]*userGroupCacheEntry, len(groups))
 		for _, group := range groups {
 			cache[group.ID] = &userGroupCacheEntry{
-				name:  group.Handle,
+				name:  cmp.Or(group.Handle, group.ID),
 				users: group.Users,
 			}
 		}
@@ -164,10 +265,38 @@ func (s *SlackClient) fetchChannelMembers(ctx context.Context, channelID string,
 	var cursor string
 	pages := 0
 	output = make(map[networkid.UserID]bridgev2.ChatMember)
+	useEdgeAPI := s.IsRealUser && s.isEnterprise()
 	for limit > 0 && pages < maxSlackPaginationPages {
 		pages++
 		chunkLimit := slackPageLimit(false, limit)
-		membersChunk, nextCursor, err := s.Client.GetUsersInConversation(&slack.GetUsersInConversationParameters{
+		if useEdgeAPI {
+			resp, err := s.Client.GetUsersListCacheContext(ctx, s.TeamID, slack.GetCachedUsersListParameters{
+				Channels:                []string{channelID},
+				Filter:                  "everyone",
+				Count:                   chunkLimit,
+				Marker:                  cursor,
+				IncludeProfileOnlyUsers: true,
+			})
+			if err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
+				break
+			}
+			for _, user := range resp.Results {
+				if user == nil || user.ID == "" {
+					continue
+				}
+				evtSender := s.makeEventSender(user.ID)
+				output[evtSender.Sender] = bridgev2.ChatMember{EventSender: evtSender}
+			}
+			limit -= len(resp.Results)
+			if resp.NextMarker == "" || resp.NextMarker == cursor {
+				cursor = ""
+				break
+			}
+			cursor = resp.NextMarker
+			continue
+		}
+		membersChunk, nextCursor, err := s.Client.GetUsersInConversationContext(ctx, &slack.GetUsersInConversationParameters{
 			ChannelID: channelID,
 			Limit:     chunkLimit,
 			Cursor:    cursor,
@@ -180,11 +309,12 @@ func (s *SlackClient) fetchChannelMembers(ctx context.Context, channelID string,
 			evtSender := s.makeEventSender(member)
 			output[evtSender.Sender] = bridgev2.ChatMember{EventSender: evtSender}
 		}
-		cursor = nextCursor
 		limit -= len(membersChunk)
-		if nextCursor == "" {
+		if nextCursor == "" || nextCursor == cursor {
+			cursor = ""
 			break
 		}
+		cursor = nextCursor
 	}
 	if cursor != "" && limit > 0 && pages >= maxSlackPaginationPages {
 		zerolog.Ctx(ctx).Warn().Str("channel_id", channelID).Int("page_limit", maxSlackPaginationPages).
