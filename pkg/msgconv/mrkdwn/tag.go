@@ -203,7 +203,7 @@ func UserMentionToHTML(out io.Writer, userID string, mxid id.UserID, name string
 	if mxid != "" {
 		_, _ = fmt.Fprintf(out, `<a href="%s">%s</a>`, mxid.URI().MatrixToURL(), html.EscapeString(cmp.Or(name, userID)))
 	} else {
-		_, _ = fmt.Fprintf(out, "&lt;@%s&gt;", userID)
+		_, _ = fmt.Fprintf(out, "&lt;@%s&gt;", html.EscapeString(userID))
 	}
 }
 
@@ -213,9 +213,9 @@ func RoomMentionToHTML(out io.Writer, channelID string, mxid id.RoomID, alias id
 	} else if mxid != "" {
 		_, _ = fmt.Fprintf(out, `<a href="%s">%s</a>`, mxid.URI(serverName).MatrixToURL(), html.EscapeString(name))
 	} else if name != "" {
-		_, _ = fmt.Fprintf(out, "%s", name)
+		_, _ = io.WriteString(out, html.EscapeString(name))
 	} else {
-		_, _ = fmt.Fprintf(out, "&lt;#%s&gt;", channelID)
+		_, _ = fmt.Fprintf(out, "&lt;#%s&gt;", html.EscapeString(channelID))
 	}
 }
 
