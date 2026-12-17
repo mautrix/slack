@@ -43,6 +43,7 @@ import (
 )
 
 const ChatInfoCacheExpiry = 1 * time.Hour
+const slackbotUserID = "USLACKBOT"
 
 var errChatInfoAlreadyAttempted = errors.New("chat info fetch already attempted")
 
@@ -469,6 +470,10 @@ func (s *SlackClient) wrapChatInfo(ctx context.Context, info *slack.Channel, isN
 			event.StateTopic: topicLevel,
 		},
 	}
+	members.PowerLevels.SetExtraUser(
+		s.Main.br.Matrix.FormatGhostMXID(slackid.MakeUserID(s.TeamID, slackbotUserID)),
+		eventsDefault,
+	)
 	if canAtChannel := s.canAtChannel.Load(); canAtChannel != nil && roomType != database.RoomTypeDM && s.makePortalKey(info).Receiver != "" {
 		roomMentionLevel := 0
 		if !*canAtChannel {
@@ -662,7 +667,7 @@ func (s *SlackClient) wrapUserInfo(userID string, info *slack.User, botInfo *sla
 	var name *string
 	var avatar *bridgev2.Avatar
 	var extraUpdateAvatarID networkid.AvatarID
-	isBot := userID == "USLACKBOT"
+	isBot := userID == slackbotUserID
 	var ep database.ExtraProfile
 	if info != nil {
 		name = ptr.Ptr(s.Main.Config.FormatDisplayname(&DisplaynameParams{

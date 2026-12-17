@@ -752,6 +752,7 @@ func (s *SlackClient) wrapChannelUpdateResync(meta simplevent.EventMeta) *simple
 		info, err := getChatInfo(ctx, portal)
 		if info != nil && info.Members != nil && info.Members.PowerLevels != nil && ptr.Val(info.Members.PowerLevels.EventsDefault) != 0 {
 			info.Members.PowerLevels.EventsDefault = nil
+			info.Members.PowerLevels.ExtraUsers = nil
 			delete(info.Members.PowerLevels.Events, event.StateTopic)
 		}
 		return info, err
