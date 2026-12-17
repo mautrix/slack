@@ -45,6 +45,9 @@ team_name_template: "{{ .Name }}"
 # Should incoming custom emoji reactions be bridged as mxc:// URIs?
 # If set to false, custom emoji reactions will be bridged as the shortcode instead, and the image won't be available.
 custom_emoji_reactions: true
+# Should incoming multi-file messages from Slack be bridged as experimental MSC4274 galleries (dm.filament.gallery)?
+# Matrix clients without MSC4274 support will not be able to view or download files in gallery messages.
+msc4274_galleries: false
 # Should channels and group DMs have the workspace icon as the Matrix room avatar?
 workspace_avatar_in_rooms: false
 # Number of participants to sync in channels (doesn't affect group DMs)

@@ -41,9 +41,10 @@ type MessageConverter struct {
 	MatrixHTMLParser  *matrixfmt.HTMLParser
 	SlackMrkdwnParser *mrkdwn.SlackMrkdwnParser
 
-	ServerName  string
-	MaxFileSize int
-	DirectMedia bool
+	ServerName       string
+	MaxFileSize      int
+	DirectMedia      bool
+	MSC4274Galleries bool
 }
 
 type contextKey int
