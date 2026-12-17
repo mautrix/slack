@@ -58,6 +58,9 @@ mute_channels_by_default: false
 # conversation discovery is limited to DMs and channel-scoped events are ignored.
 # Other Slack API responses may still include channel metadata, which is not bridged.
 dm_only: false
+# Should interactive app prompts be bridged as polls using unstable MSC3381 event types?
+# Voting on a poll clicks the matching button or menu option in Slack.
+extev_polls: false
 
 # Options for backfilling messages from Slack.
 backfill:

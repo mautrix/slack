@@ -44,6 +44,7 @@ type MessageConverter struct {
 	ServerName  string
 	MaxFileSize int
 	DirectMedia bool
+	ExtEvPolls  bool
 }
 
 type contextKey int
@@ -53,6 +54,7 @@ const (
 	contextKeySource
 	contextKeyTables
 	contextKeyMessageFiles
+	contextKeyMessageBotID
 )
 
 type SlackClientProvider interface {

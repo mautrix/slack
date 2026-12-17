@@ -61,6 +61,7 @@ func (s *SlackConnector) SetUseDirectMedia() {
 }
 
 func (s *SlackConnector) Start(ctx context.Context) error {
+	s.MsgConv.ExtEvPolls = s.Config.ExtEvPolls
 	return s.DB.Upgrade(ctx)
 }
 
