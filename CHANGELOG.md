@@ -1,3 +1,18 @@
+# v26.12
+
+* Added bridging starred conversations as favorites on Matrix.
+* Added mark unread bridging.
+* Added periodic refresh for Gravatar-backed user avatars.
+* Added bridging for Slack table and image blocks.
+* Changed emoji sync to only look up missing emojis instead of resyncing
+  everything when an unknown emoji is encountered.
+* Fixed some types of URL previews not being bridged properly from Slack.
+* Fixed channel info being potentially outdated when rejoining a channel that
+  was previously bridged.
+* Fixed link preview titles having Slack markup.
+* Fixed user mention pills being empty if the mentioned user's ghost hadn't been
+  synced yet.
+
 # v26.11
 
 * Added support for custom group DM names.

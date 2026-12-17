@@ -17,7 +17,6 @@
 package msgconv
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -27,6 +26,7 @@ import (
 	"html"
 	"image"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"slices"
@@ -407,6 +407,7 @@ func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, po
 		canvasHTML := fmt.Sprintf("<p>%s</p>", mc.renderCanvasLink(ctx, client, &file))
 		if textPart == nil {
 			content := format.HTMLToContent(canvasHTML)
+			content.Mentions = &event.Mentions{}
 			textPart = &bridgev2.ConvertedMessagePart{
 				Type:    event.EventMessage,
 				Content: &content,
@@ -488,19 +489,37 @@ func makeErrorMessage(partID networkid.PartID, message string, args ...any) *bri
 	}
 }
 
-type doctypeCheckingWriteProxy struct {
-	io.Writer
-	isStart bool
+var ErrHTMLFile = errors.New("received HTML file")
+
+func isHTMLFileResponse(resp *http.Response) bool {
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType != "text/html" {
+		return false
+	}
+	disp, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
+	return disp != "attachment"
 }
 
-var errHTMLFile = errors.New("received HTML file")
-
-func (dtwp *doctypeCheckingWriteProxy) Write(p []byte) (n int, err error) {
-	if dtwp.isStart && bytes.HasPrefix(p, []byte("<!DOCTYPE html>")) {
-		return 0, errHTMLFile
+func OpenSlackFile(ctx context.Context, client *slack.Client, url string) (*http.Response, error) {
+	resp, err := client.GetFileResponseContext(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	dtwp.isStart = false
-	return dtwp.Writer.Write(p)
+	if isHTMLFileResponse(resp) {
+		_ = resp.Body.Close()
+		return nil, ErrHTMLFile
+	}
+	return resp, nil
+}
+
+func downloadSlackFile(ctx context.Context, client *slack.Client, url string, dest io.Writer) error {
+	resp, err := OpenSlackFile(ctx, client, url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(dest, resp.Body)
+	return err
 }
 
 func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client, partID networkid.PartID, file *slack.File) *bridgev2.ConvertedMessagePart {
@@ -546,15 +565,15 @@ func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridg
 			MimeType:        content.Info.MimeType,
 		}
 		if url != "" {
-			err = client.GetFileContext(ctx, url, &doctypeCheckingWriteProxy{Writer: dest, isStart: true})
-			if errors.Is(err, errHTMLFile) {
+			err = downloadSlackFile(ctx, client, url, dest)
+			if errors.Is(err, ErrHTMLFile) {
 				log.Warn().Msg("Received HTML file from Slack, retrying in 5 seconds")
 				select {
 				case <-time.After(5 * time.Second):
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
-				err = client.GetFileContext(ctx, url, dest)
+				err = downloadSlackFile(ctx, client, url, dest)
 			}
 		} else if file.PermalinkPublic != "" {
 			var req *http.Request
@@ -590,21 +609,19 @@ func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridg
 			}
 		}
 		if convertAudio {
-			destFile := dest.(*os.File)
-			_ = destFile.Close()
 			sourceMime := file.Mimetype
 			// Slack claims audio messages are webm/opus, but actually stores mp4/aac?
 			if strings.HasSuffix(url, ".mp4") || strings.HasSuffix(url, ".m4a") {
 				sourceMime = "audio/mp4"
 			}
-			tempFileWithExt := destFile.Name() + exmime.ExtensionFromMimetype(sourceMime)
-			err = os.Rename(destFile.Name(), tempFileWithExt)
-			if err != nil {
-				log.Err(err).Msg("Failed to rename temp file")
-				retErr = makeErrorMessage(partID, "Failed to rename temp file")
-				return
+			demuxer := ffmpeg.DemuxerFromMime(sourceMime)
+			if demuxer == "" {
+				log.Debug().Str("source_mime", sourceMime).Msg("No demuxer found for mime type")
+				retErr = makeErrorMessage(partID, "Failed to convert voice message: unsupported mime type")
+				return nil, fmt.Errorf("no demuxer found for mimetype %s", sourceMime)
 			}
-			res.ReplacementFile, err = ffmpeg.ConvertPath(ctx, tempFileWithExt, ".ogg", []string{}, []string{"-c:a", "libopus"}, true)
+			destFile := dest.(*os.File)
+			res.ReplacementFile, err = ffmpeg.ConvertPath(ctx, destFile.Name(), ".ogg", []string{"-f", demuxer}, []string{"-c:a", "libopus"}, true)
 			if err != nil {
 				log.Err(err).Msg("Failed to convert voice message")
 				retErr = makeErrorMessage(partID, "Failed to convert voice message")

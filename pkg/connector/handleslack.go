@@ -373,17 +373,19 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 
 	case *slack.ChannelJoinedEvent:
 		s.invalidateChatInfoCache(evt.Channel.ID)
+		s.setLastReadCache(evt.Channel.ID, evt.Channel.LastRead)
 		meta, metaErr = s.makeEventMeta(ctx, evt.Channel.ID, &evt.Channel, s.UserID, "")
 		meta.CreatePortal = true
-		wrapped = wrapMemberChange(meta, meta.Sender, event.MembershipJoin, "")
+		wrapped = s.wrapChatResync(meta, "", nil, true)
 	case *slack.ChannelLeftEvent:
 		meta, metaErr = s.makeEventMeta(ctx, evt.Channel, nil, s.UserID, evt.Timestamp)
 		wrapped = wrapMemberChange(meta, meta.Sender, event.MembershipLeave, event.MembershipJoin)
 	case *slack.GroupJoinedEvent:
 		s.invalidateChatInfoCache(evt.Channel.ID)
+		s.setLastReadCache(evt.Channel.ID, evt.Channel.LastRead)
 		meta, metaErr = s.makeEventMeta(ctx, evt.Channel.ID, &evt.Channel, s.UserID, "")
 		meta.CreatePortal = true
-		wrapped = wrapMemberChange(meta, meta.Sender, event.MembershipJoin, "")
+		wrapped = s.wrapChatResync(meta, "", nil, true)
 	case *slack.GroupLeftEvent:
 		meta, metaErr = s.makeEventMeta(ctx, evt.Channel, nil, s.UserID, evt.Timestamp)
 		wrapped = wrapMemberChange(meta, meta.Sender, event.MembershipLeave, event.MembershipJoin)

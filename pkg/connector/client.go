@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -66,8 +68,38 @@ const slackMaxRetries = 5
 
 const maxServerErrorConnectAttempts = 10
 
+var slackHTTPClient = &http.Client{
+	CheckRedirect: slackCheckRedirect,
+}
+
+func isSlackFileURL(u *url.URL) bool {
+	return u != nil && u.Scheme == "https" && (u.Host == "files.slack.com" || u.Host == "files-origin.slack.com")
+}
+
+func slackCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 || !isSlackFileURL(req.URL) {
+		return nil
+	}
+	for _, prev := range via {
+		if !isSlackFileURL(prev.URL) {
+			return nil
+		}
+	}
+	if auth := via[0].Header.Get("Authorization"); auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	if cookies := via[0].Header.Values("Cookie"); len(cookies) > 0 {
+		req.Header["Cookie"] = slices.Clone(cookies)
+	}
+	return nil
+}
+
 func makeSlackClient(log *zerolog.Logger, token, cookieToken, appToken string) *slack.Client {
 	options := []slack.Option{
+		slack.OptionHTTPClient(slackHTTPClient),
 		slack.OptionLog(slackgoZerolog{Logger: log.With().Str("component", "slackgo").Logger()}),
 		slack.OptionDebug(log.GetLevel() == zerolog.TraceLevel),
 		slack.OptionRetry(slackMaxRetries),
@@ -144,8 +176,9 @@ type chatInfoCacheEntry struct {
 }
 
 type userGroupCacheEntry struct {
-	name  string
-	users []string
+	name      string
+	users     []string
+	expiresAt time.Time
 }
 
 type SlackClient struct {
@@ -176,6 +209,7 @@ type SlackClient struct {
 	starredChannels        *exsync.Set[string]
 	userGroupInfoCache     map[string]*userGroupCacheEntry
 	userGroupInfoCacheTS   time.Time
+	userGroupBackoffUntil  time.Time
 	userGroupInfoCacheLock sync.Mutex
 	lastReadCache          map[string]string
 	lastReadCacheLock      sync.Mutex
@@ -206,6 +240,10 @@ func slackPageLimit(unlimited bool, remaining int) int {
 
 func (s *SlackClient) GetClient() *slack.Client {
 	return s.Client
+}
+
+func (s *SlackClient) isEnterprise() bool {
+	return strings.HasPrefix(s.TeamID, "E")
 }
 
 func (s *SlackClient) sendConnectionErrorState(err error) {

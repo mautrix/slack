@@ -17,6 +17,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/mediaproxy"
 
+	"go.mau.fi/mautrix-slack/pkg/msgconv"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
@@ -74,19 +76,23 @@ func (s *SlackConnector) downloadFile(ctx context.Context, meta *slackid.DirectM
 	if file.IsExternal {
 		return &mediaproxy.GetMediaResponseURL{URL: url}, nil
 	}
-	resp, err := client.Client.GetFileResponseContext(ctx, url)
+	resp, err := msgconv.OpenSlackFile(ctx, client.Client, url)
 	if err != nil {
 		return nil, wrapSlackDownloadError(fmt.Errorf("failed to download file: %w", err))
 	}
 	return &mediaproxy.GetMediaResponseData{
 		Reader:        resp.Body,
-		ContentType:   file.Mimetype,
+		ContentType:   cmp.Or(file.Mimetype, resp.Header.Get("Content-Type")),
 		ContentLength: max(resp.ContentLength, 0),
 	}, nil
 }
 
 func wrapSlackDownloadError(err error) error {
 	var mapped mautrix.RespError
+	if errors.Is(err, msgconv.ErrHTMLFile) {
+		mapped = mautrix.MUnknown.WithMessage("Slack failed to serve the file").WithStatus(http.StatusBadGateway).WithCanRetry(true)
+		return fmt.Errorf("%w: %w", mapped, err)
+	}
 	var statusErr slack.StatusCodeError
 	if errors.As(err, &statusErr) {
 		switch statusErr.Code {

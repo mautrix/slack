@@ -108,7 +108,11 @@ func wrapSlackLoginError(err error) error {
 	var mapped bridgev2.RespError
 	switch slackAPIErrorCode(err) {
 	case "":
-		return fmt.Errorf("%w: %w", ErrLoginUnknown, err)
+		var statusErr slack.StatusCodeError
+		if !errors.As(err, &statusErr) || (statusErr.Code != http.StatusUnauthorized && statusErr.Code != http.StatusForbidden) {
+			return fmt.Errorf("%w: %w", ErrLoginUnknown, err)
+		}
+		mapped = ErrLoginInvalidAuth
 	case "invalid_auth", "not_authed", "no_permission":
 		mapped = ErrLoginInvalidAuth
 	case "token_revoked", "token_expired":
