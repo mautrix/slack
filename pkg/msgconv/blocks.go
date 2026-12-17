@@ -359,20 +359,20 @@ func (mc *MessageConverter) renderRichTextSectionElements(
 				codepoints := strings.Split(e.Unicode, "-")
 				for _, codepoint := range codepoints {
 					codepointInt, _ := strconv.ParseInt(codepoint, 16, 32)
-					htmlText.WriteRune(rune(codepointInt))
+					htmlText.WriteString(html.EscapeString(string(rune(codepointInt))))
 				}
 			} else {
 				sc := ctx.Value(contextKeySource).(*bridgev2.UserLogin).Client.(SlackClientProvider)
 				emoji, isImage := sc.GetEmoji(ctx, e.Name)
 				if isImage {
-					htmlText.WriteString(fmt.Sprintf(`<img data-mx-emoticon src="%[1]s" alt=":%[2]s:" title=":%[2]s:" height="32"/>`, emoji, e.Name))
+					htmlText.WriteString(fmt.Sprintf(`<img data-mx-emoticon src="%[1]s" alt=":%[2]s:" title=":%[2]s:" height="32"/>`, html.EscapeString(emoji), html.EscapeString(e.Name)))
 				} else {
-					htmlText.WriteString(emoji)
+					htmlText.WriteString(html.EscapeString(emoji))
 				}
 			}
 			closingTags(&htmlText, e.Style)
 		case *slack.RichTextSectionColorElement:
-			htmlText.WriteString(e.Value)
+			htmlText.WriteString(html.EscapeString(e.Value))
 		case *slack.RichTextSectionDateElement:
 			mrkdwn.DateToHTML(&htmlText, e.Timestamp.Time(), e.Format, ptr.Val(e.URL))
 		case *slack.RichTextSectionMessageMentionElement:
@@ -639,7 +639,7 @@ func (mc *MessageConverter) renderSlackRichTextElement(ctx context.Context, numE
 		panic("renderSlackRichTextElement should not be called with RichTextList")
 	default:
 		zerolog.Ctx(ctx).Debug().Type("element_type", e).Msg("Unsupported Slack rich text element")
-		return fmt.Sprintf("<i>Unsupported section %s in Slack text.</i>", e.RichTextElementType())
+		return fmt.Sprintf("<i>Unsupported section %s in Slack text.</i>", html.EscapeString(string(e.RichTextElementType())))
 	}
 }
 
@@ -790,7 +790,7 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 			for _, message_block := range attachment.MessageBlocks {
 				renderedAttachment := mc.blocksToHTML(ctx, message_block.Message.Blocks, true, mentions)
 				htmlText.WriteString(fmt.Sprintf("<blockquote><b>%s</b><br>%s<a href=\"%s\"><i>%s</i></a><br></blockquote>",
-					attachment.AuthorName, renderedAttachment, attachment.FromURL, attachment.Footer))
+					html.EscapeString(attachment.AuthorName), renderedAttachment, html.EscapeString(attachment.FromURL), html.EscapeString(attachment.Footer)))
 			}
 			if htmlText.Len() == startLen {
 				if fallback := mc.renderMessageUnfurlFallback(ctx, attachment, mentions); fallback != "" {
@@ -818,7 +818,7 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 						fieldBody += "<tr>"
 					}
 					fieldBody += fmt.Sprintf("<td><strong>%s</strong><br>%s</td>",
-						field.Title, mc.mrkdwnToMatrixHtml(ctx, field.Value, mentions))
+						html.EscapeString(field.Title), mc.mrkdwnToMatrixHtml(ctx, field.Value, mentions))
 					short = !short && field.Short
 					if !short {
 						fieldBody += "</tr>"

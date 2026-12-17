@@ -353,6 +353,7 @@ func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, po
 		canvasHTML := fmt.Sprintf("<p>%s</p>", mc.renderCanvasLink(ctx, client, &file))
 		if textPart == nil {
 			content := format.HTMLToContent(canvasHTML)
+			content.Mentions = &event.Mentions{}
 			textPart = &bridgev2.ConvertedMessagePart{
 				Type:    event.EventMessage,
 				Content: &content,
