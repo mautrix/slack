@@ -186,10 +186,14 @@ func (s *SlackConnector) downloadPlainFile(ctx context.Context, url, thing strin
 		return nil, fmt.Errorf("failed to download %s: %w", thing, err)
 	} else if getResp.StatusCode != http.StatusOK {
 		_ = getResp.Body.Close()
-		if retryAfter := getResp.Header.Get("Retry-After"); retryAfter != "" {
-			return nil, fmt.Errorf("failed to download %s from %s: unexpected status code %d (retry after %s)", thing, req.URL.Host, getResp.StatusCode, retryAfter)
+		host := getResp.Request.URL.Host
+		if host != req.URL.Host {
+			host = fmt.Sprintf("%s (via %s)", host, req.URL.Host)
 		}
-		return nil, fmt.Errorf("failed to download %s from %s: unexpected status code %d", thing, req.URL.Host, getResp.StatusCode)
+		if retryAfter := getResp.Header.Get("Retry-After"); retryAfter != "" {
+			return nil, fmt.Errorf("failed to download %s from %s: unexpected status code %d (retry after %s)", thing, host, getResp.StatusCode, retryAfter)
+		}
+		return nil, fmt.Errorf("failed to download %s from %s: unexpected status code %d", thing, host, getResp.StatusCode)
 	}
 
 	data, err := io.ReadAll(getResp.Body)
