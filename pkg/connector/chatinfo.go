@@ -649,6 +649,10 @@ func gravatarRecheckDue(avatarID networkid.AvatarID) bool {
 	return legacyGravatarAvatarID.MatchString(id) || isGravatarURL(id)
 }
 
+func shouldRefetchUserInfo(ghost *bridgev2.Ghost) bool {
+	return !ghost.AvatarSet || gravatarRecheckDue(ghost.AvatarID)
+}
+
 func (s *SlackClient) makeAvatar(avatarURL, slackAvatarHash string) *bridgev2.Avatar {
 	avatarID := networkid.AvatarID(slackAvatarHash)
 	if avatarID == "" {
@@ -702,7 +706,7 @@ func (s *SlackClient) wrapUserInfo(userID string, info *slack.User, botInfo *sla
 		avatar = s.makeAvatar(avatarURL, avatarID)
 		// Optimization to avoid updating legacy avatars
 		oldAvatarID := string(ghost.AvatarID)
-		if !isGravatar && strings.HasPrefix(oldAvatarID, "https://") && (oldAvatarID == avatarURL || strings.Contains(oldAvatarID, info.Profile.AvatarHash)) {
+		if ghost.AvatarSet && !isGravatar && strings.HasPrefix(oldAvatarID, "https://") && (oldAvatarID == avatarURL || strings.Contains(oldAvatarID, info.Profile.AvatarHash)) {
 			extraUpdateAvatarID = avatar.ID
 			avatar = nil
 		}
@@ -747,7 +751,7 @@ func (s *SlackClient) syncManyUsers(ctx context.Context, ghosts map[string]*brid
 		meta := ghost.Metadata.(*slackid.GhostMetadata)
 		_, userID := slackid.ParseUserID(ghost.ID)
 		params.UpdatedIDs[userID] = meta.SlackUpdatedTS
-		if gravatarRecheckDue(ghost.AvatarID) {
+		if shouldRefetchUserInfo(ghost) {
 			params.UpdatedIDs[userID] = 0
 		}
 	}
@@ -799,6 +803,9 @@ func (s *SlackClient) fetchUserInfo(ctx context.Context, userID string, lastUpda
 			}, nil
 		}
 	} else if s.IsRealUser {
+		if shouldRefetchUserInfo(ghost) {
+			lastUpdated = 0
+		}
 		var infos map[string]*slack.User
 		infos, err = s.Client.GetUsersCacheContext(ctx, s.TeamID, slack.GetCachedUsersParameters{
 			CheckInteraction:        true,
