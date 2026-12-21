@@ -60,6 +60,7 @@ func (s *SlackConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities 
 		TypingRepeatInterval: 5 * time.Second,
 		Provisioning: bridgev2.ProvisioningCapabilities{
 			ImagePackImport: true,
+			ProfileUpdate:   true,
 			ResolveIdentifier: bridgev2.ResolveIdentifierCapabilities{
 				CreateDM:    true,
 				LookupEmail: false,
