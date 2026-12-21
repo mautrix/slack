@@ -806,10 +806,11 @@ func mimeToMsgType(mime string) event.MessageType {
 	}
 }
 
+const PollPartID networkid.PartID = "poll"
+
 const (
-	PollPartID         networkid.PartID = "poll"
-	PollVotePartPrefix                  = "vote:"
-	maxPollAnswers                      = 20
+	PollVotePartPrefix = "vote:"
+	maxPollAnswers     = 20
 )
 
 func blockButtonPollAction(attachmentID, blockID string, button *slack.ButtonBlockElement) *slackid.PollAction {
