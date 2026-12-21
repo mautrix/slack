@@ -26,6 +26,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/slack-go/slack"
+	"go.mau.fi/util/retryafter"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -175,26 +176,64 @@ func (s *SlackClient) addEmoji(ctx context.Context, emojiName, emojiValue string
 	return dbEmoji
 }
 
+const (
+	maxPlainFileRetries    = 1
+	maxPlainFileRetryDelay = 3 * time.Second
+)
+
+func formatDownloadHost(resp *http.Response, req *http.Request) string {
+	origHost := req.URL.Host
+	if resp.Request == nil || resp.Request.URL == nil || resp.Request.URL.Host == "" || resp.Request.URL.Host == origHost {
+		return origHost
+	}
+	return fmt.Sprintf("%s (via %s)", resp.Request.URL.Host, origHost)
+}
+
 func (s *SlackConnector) downloadPlainFile(ctx context.Context, url, thing string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare request: %w", err)
-	}
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare request: %w", err)
+		}
 
-	getResp, err := s.MsgConv.HTTP.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to download %s: %w", thing, err)
-	} else if getResp.StatusCode != http.StatusOK {
+		getResp, err := s.MsgConv.HTTP.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("failed to download %s: %w", thing, err)
+		}
+		if getResp.StatusCode == http.StatusOK {
+			data, err := io.ReadAll(getResp.Body)
+			_ = getResp.Body.Close()
+			if err != nil {
+				return nil, fmt.Errorf("failed to read %s data: %w", thing, err)
+			}
+			return data, nil
+		}
 		_ = getResp.Body.Close()
-		return nil, fmt.Errorf("failed to download %s: unexpected status code %d", thing, getResp.StatusCode)
-	}
 
-	data, err := io.ReadAll(getResp.Body)
-	_ = getResp.Body.Close()
-	if err != nil {
-		return nil, fmt.Errorf("failed to read %s data: %w", thing, err)
+		retryAfterHeader := strings.TrimSpace(getResp.Header.Get("Retry-After"))
+		if attempt < maxPlainFileRetries && retryafter.Should(getResp.StatusCode, true) {
+			delay := retryafter.Parse(retryAfterHeader, time.Second)
+			if delay >= 0 && delay <= maxPlainFileRetryDelay {
+				if delay == 0 {
+					delay = time.Second
+				}
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, fmt.Errorf("failed to download %s: %w", thing, ctx.Err())
+				case <-timer.C:
+					continue
+				}
+			}
+		}
+
+		host := formatDownloadHost(getResp, req)
+		if retryAfterHeader != "" {
+			return nil, fmt.Errorf("failed to download %s from %s: unexpected status code %d (retry after %s)", thing, host, getResp.StatusCode, retryAfterHeader)
+		}
+		return nil, fmt.Errorf("failed to download %s from %s: unexpected status code %d", thing, host, getResp.StatusCode)
 	}
-	return data, nil
 }
 
 func (s *SlackConnector) reuploadEmoji(ctx context.Context, intent bridgev2.MatrixAPI, url string) (id.ContentURIString, error) {
