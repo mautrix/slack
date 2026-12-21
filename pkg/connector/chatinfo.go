@@ -780,6 +780,15 @@ func (s *SlackClient) syncManyUsers(ctx context.Context, ghosts map[string]*brid
 	zerolog.Ctx(ctx).Debug().Msg("Finished syncing users")
 }
 
+func isUserNotFoundError(err error) bool {
+	switch slackAPIErrorCode(err) {
+	case "user_not_found", "user_not_visible":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *SlackClient) fetchUserInfo(ctx context.Context, userID string, lastUpdated int64, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
 	if len(userID) == 0 {
 		return nil, fmt.Errorf("empty user ID")
@@ -821,7 +830,7 @@ func (s *SlackClient) fetchUserInfo(ctx context.Context, userID string, lastUpda
 				info, err = s.Client.GetUserInfoContext(ctx, userID)
 				ok = err == nil
 			}
-			if !ok {
+			if !ok && (err == nil || isUserNotFoundError(err)) {
 				zerolog.Ctx(ctx).Debug().Err(err).Str("user_id", userID).Msg("User not found, not retrying until next sync interval")
 				return &bridgev2.UserInfo{
 					ExtraUpdates: func(ctx context.Context, ghost *bridgev2.Ghost) bool {
