@@ -472,7 +472,9 @@ func (mc *MessageConverter) renderSlackBlock(ctx context.Context, block slack.Bl
 func (mc *MessageConverter) renderSlackActionBlock(ctx context.Context, block *slack.ActionBlock, mentions *event.Mentions) (string, bool) {
 	var buttons []string
 	addButtonText := false
+	bridgedAsPoll := false
 	unsupported := false
+	hasPoll, _ := ctx.Value(contextKeyHasPoll).(bool)
 	if block.Elements != nil {
 		for _, element := range block.Elements.ElementSet {
 			var label *slack.TextBlockObject
@@ -497,14 +499,20 @@ func (mc *MessageConverter) renderSlackActionBlock(ctx context.Context, block *s
 			if url != "" {
 				buttons = append(buttons, fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(url), labelHTML))
 			} else {
-				buttons = append(buttons, fmt.Sprintf("&lt;%s&gt;", labelHTML))
 				button, isButton := element.(*slack.ButtonBlockElement)
-				botID, _ := ctx.Value(contextKeyMessageBotID).(string)
-				addButtonText = addButtonText || !mc.ExtEvPolls || !isButton || button.Confirm != nil || botID == ""
+				if hasPoll && isButton && button.Confirm == nil {
+					bridgedAsPoll = true
+					continue
+				}
+				buttons = append(buttons, fmt.Sprintf("&lt;%s&gt;", labelHTML))
+				addButtonText = true
 			}
 		}
 	}
 	if len(buttons) == 0 {
+		if bridgedAsPoll && !unsupported {
+			return "", false
+		}
 		return "<i>Slack message contains unsupported elements.</i>", true
 	}
 	htmlText := strings.Join(buttons, " - ")
@@ -653,9 +661,13 @@ func (mc *MessageConverter) blocksToHTML(ctx context.Context, blocks slack.Block
 		text, _ := mc.renderSlackBlock(ctx, blocks.BlockSet[0], mentions)
 		htmlText.WriteString(text)
 	} else {
+		hasPoll, _ := ctx.Value(contextKeyHasPoll).(bool)
 		var lastBlockWasUnsupported bool = false
 		for _, block := range blocks.BlockSet {
 			text, unsupported := mc.renderSlackBlock(ctx, block, mentions)
+			if text == "" && hasPoll {
+				continue
+			}
 			if _, isTable := block.(*slack.TableBlock); isTable {
 				// A table can't go inside <p>.
 				htmlText.WriteString(text)
@@ -777,26 +789,32 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 	urlPreviews := make([]*event.BeeperLinkPreview, 0)
 	var htmlText strings.Builder
 
+	hasPoll, _ := ctx.Value(contextKeyHasPoll).(bool)
 	htmlText.WriteString(mc.blocksToHTML(ctx, blocks, false, mentions))
 
-	if len(attachments) > 0 && htmlText.String() != "" {
+	if !hasPoll && len(attachments) > 0 && htmlText.String() != "" {
 		htmlText.WriteString("<br>")
 	}
 
+	var attachmentsHTML strings.Builder
+	attOut := &htmlText
+	if hasPoll {
+		attOut = &attachmentsHTML
+	}
 	for _, attachment := range attachments {
 		if isImageAttachment(&attachment) {
 			continue
 		}
 		if attachment.IsMsgUnfurl {
-			startLen := htmlText.Len()
+			startLen := attOut.Len()
 			for _, message_block := range attachment.MessageBlocks {
-				renderedAttachment := mc.blocksToHTML(context.WithValue(ctx, contextKeyMessageBotID, ""), message_block.Message.Blocks, true, mentions)
-				htmlText.WriteString(fmt.Sprintf("<blockquote><b>%s</b><br>%s<a href=\"%s\"><i>%s</i></a><br></blockquote>",
+				renderedAttachment := mc.blocksToHTML(context.WithValue(ctx, contextKeyHasPoll, false), message_block.Message.Blocks, true, mentions)
+				attOut.WriteString(fmt.Sprintf("<blockquote><b>%s</b><br>%s<a href=\"%s\"><i>%s</i></a><br></blockquote>",
 					html.EscapeString(attachment.AuthorName), renderedAttachment, html.EscapeString(attachment.FromURL), html.EscapeString(attachment.Footer)))
 			}
-			if htmlText.Len() == startLen {
+			if attOut.Len() == startLen {
 				if fallback := mc.renderMessageUnfurlFallback(ctx, attachment, mentions); fallback != "" {
-					htmlText.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", fallback))
+					attOut.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", fallback))
 				}
 			}
 		} else if attachment.FromURL != "" && attachment.OriginalURL != "" && (attachment.Title != "" || attachment.ImageURL == attachment.FromURL) && (len(attachment.Fields) == 0 || !attachment.IsAppUnfurl) && len(attachment.Actions) == 0 {
@@ -805,13 +823,15 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 		} else if len(attachment.Blocks.BlockSet) > 0 {
 			for _, message_block := range attachment.Blocks.BlockSet {
 				renderedAttachment, _ := mc.renderSlackBlock(ctx, message_block, mentions)
-				htmlText.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", renderedAttachment))
+				if !hasPoll || renderedAttachment != "" {
+					attOut.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", renderedAttachment))
+				}
 			}
 		} else {
 			if len(attachment.Pretext) > 0 {
-				htmlText.WriteString(fmt.Sprintf("<p>%s</p>", mc.mrkdwnToMatrixHtml(ctx, attachment.Pretext, mentions)))
+				attOut.WriteString(fmt.Sprintf("<p>%s</p>", mc.mrkdwnToMatrixHtml(ctx, attachment.Pretext, mentions)))
 			}
-			htmlText.WriteString(fmt.Sprintf("<blockquote>%s", mc.renderAttachmentFallback(ctx, attachment, mentions)))
+			attOut.WriteString(fmt.Sprintf("<blockquote>%s", mc.renderAttachmentFallback(ctx, attachment, mentions)))
 			if len(attachment.Fields) > 0 {
 				var fieldBody string
 				var short = false
@@ -826,9 +846,9 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 						fieldBody += "</tr>"
 					}
 				}
-				htmlText.WriteString(fmt.Sprintf("<table>%s</table>", fieldBody))
+				attOut.WriteString(fmt.Sprintf("<table>%s</table>", fieldBody))
 			} else {
-				htmlText.WriteString("<br>")
+				attOut.WriteString("<br>")
 			}
 			var footerParts []string
 			if len(attachment.Footer) > 0 {
@@ -840,10 +860,20 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 				footerParts = append(footerParts, t.Local().Format("Jan 02, 2006 15:04:05 MST"))
 			}
 			if len(footerParts) > 0 {
-				htmlText.WriteString(fmt.Sprintf("<sup>%s</sup>", strings.Join(footerParts, " | ")))
+				attOut.WriteString(fmt.Sprintf("<sup>%s</sup>", strings.Join(footerParts, " | ")))
 			}
-			htmlText.WriteString("</blockquote>")
+			attOut.WriteString("</blockquote>")
 		}
+	}
+	if hasPoll && attachmentsHTML.Len() > 0 {
+		if htmlText.Len() > 0 {
+			htmlText.WriteString("<br>")
+		}
+		htmlText.WriteString(attachmentsHTML.String())
+	}
+
+	if hasPoll && htmlText.Len() == 0 && len(urlPreviews) == 0 {
+		return nil, nil
 	}
 
 	content := format.HTMLToContent(htmlText.String())

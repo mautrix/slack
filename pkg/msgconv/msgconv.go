@@ -54,7 +54,7 @@ const (
 	contextKeySource
 	contextKeyTables
 	contextKeyMessageFiles
-	contextKeyMessageBotID
+	contextKeyHasPoll
 )
 
 type SlackClientProvider interface {

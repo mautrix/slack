@@ -18,12 +18,10 @@ package msgconv
 
 import (
 	"context"
-	"fmt"
 	"html"
 	"strconv"
 	"strings"
 
-	"github.com/rs/zerolog"
 	"github.com/slack-go/slack"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/format"
@@ -108,10 +106,8 @@ func (mc *MessageConverter) renderSlackTableCell(ctx context.Context, cell slack
 			return html.EscapeString(c.Text)
 		}
 		return strconv.FormatFloat(c.Value, 'f', -1, 64)
-	case nil:
-		return ""
 	default:
-		zerolog.Ctx(ctx).Debug().Type("cell_type", c).Msg("Unsupported Slack table cell")
-		return fmt.Sprintf("<i>Unsupported table cell %s in Slack text.</i>", html.EscapeString(string(cell.TableCellType())))
+		// nil: an empty cell
+		return ""
 	}
 }

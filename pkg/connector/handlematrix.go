@@ -306,7 +306,7 @@ func (s *SlackClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridge
 	if s.Client == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
-	if strings.HasPrefix(string(msg.TargetMessage.PartID), pollVotePartPrefix) {
+	if strings.HasPrefix(string(msg.TargetMessage.PartID), msgconv.PollVotePartPrefix) {
 		return fmt.Errorf("%w: poll votes can't be deleted", bridgev2.ErrUnsupportedMessageType)
 	}
 	_, channelID, messageID, ok := slackid.ParseMessageID(msg.TargetMessage.ID)
@@ -317,19 +317,17 @@ func (s *SlackClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridge
 	return wrapSlackMatrixError(err)
 }
 
-const pollVotePartPrefix = "vote:"
-
 func (s *SlackClient) deletePollVotes(ctx context.Context, portal *bridgev2.Portal, messageID networkid.MessageID) {
-	parts, err := s.Main.br.DB.Message.GetAllPartsByID(ctx, portal.Receiver, messageID)
+	parts, err := portal.Bridge.DB.Message.GetAllPartsByID(ctx, portal.Receiver, messageID)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to get message parts to delete poll votes")
 		return
 	}
 	for _, part := range parts {
-		if !strings.HasPrefix(string(part.PartID), pollVotePartPrefix) {
+		if !strings.HasPrefix(string(part.PartID), msgconv.PollVotePartPrefix) {
 			continue
 		}
-		err = s.Main.br.DB.Message.Delete(ctx, part.RowID)
+		err = portal.Bridge.DB.Message.Delete(ctx, part.RowID)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Str("part_id", string(part.PartID)).Msg("Failed to delete poll vote")
 		}
@@ -355,11 +353,14 @@ func (s *SlackClient) HandleMatrixPollVote(ctx context.Context, msg *bridgev2.Ma
 		return nil, fmt.Errorf("unknown poll answer ID %q", msg.Content.Response.Answers[0])
 	}
 	action := pollMeta.Actions[answerIdx]
+	if action == nil {
+		return nil, fmt.Errorf("unknown poll answer ID %q", msg.Content.Response.Answers[0])
+	}
 	teamID, channelID, messageTS, ok := slackid.ParseMessageID(msg.VoteTo.ID)
 	if !ok {
 		return nil, errors.New("invalid message ID")
 	}
-	if action.ActionID != "" {
+	if action.IsBlock {
 		container := slack.BlockActionsContainer{
 			Type:        "message",
 			MessageTS:   messageTS,
@@ -410,9 +411,9 @@ func (s *SlackClient) HandleMatrixPollVote(ctx context.Context, msg *bridgev2.Ma
 	return &bridgev2.MatrixMessageResponse{
 		DB: &database.Message{
 			ID:        msg.VoteTo.ID,
-			PartID:    networkid.PartID(pollVotePartPrefix + msg.Event.ID),
+			PartID:    networkid.PartID(msgconv.PollVotePartPrefix + msg.Event.ID),
 			SenderID:  slackid.MakeUserID(s.TeamID, s.UserID),
-			Timestamp: msg.VoteTo.Timestamp,
+			Timestamp: msg.VoteTo.Timestamp.Add(-time.Nanosecond),
 			Metadata:  &slackid.MessageMetadata{},
 		},
 	}, nil
