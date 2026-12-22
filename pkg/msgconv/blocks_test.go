@@ -3,6 +3,8 @@ package msgconv
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/slack-go/slack"
@@ -162,5 +164,87 @@ func TestSlackBlocksToMatrixMessageMentionPermalink(t *testing.T) {
 	expectedHTML := `take a look at <a href="https://example.slack.com/archives/C123/p1234567890123456">testbot in #general</a>`
 	if part.Content.FormattedBody != expectedHTML {
 		t.Fatalf("unexpected formatted body: %q", part.Content.FormattedBody)
+	}
+}
+
+func TestNormalizeAttachmentColor(t *testing.T) {
+	for input, expected := range map[string]string{
+		"good":     "#2eb886",
+		"warning":  "#daa038",
+		"danger":   "#a30200",
+		"#439FE0":  "#439fe0",
+		"#345":     "#334455",
+		"":         "",
+		"Good":     "",
+		"439FE0":   "",
+		"#439FE":   "",
+		"#439FE0a": "",
+		"#ggg":     "",
+		"red":      "",
+		"#fff\" x": "",
+	} {
+		if actual := normalizeAttachmentColor(input); actual != expected {
+			t.Errorf("normalizeAttachmentColor(%q) = %q, expected %q", input, actual, expected)
+		}
+	}
+}
+
+func TestSlackBlocksToMatrixAttachmentColor(t *testing.T) {
+	mc := testMessageConverter()
+	part, err := mc.slackBlocksToMatrix(context.Background(), nil, nil, slack.Blocks{}, []slack.Attachment{
+		{Color: "good", Text: "Pipeline passed"},
+		{Text: "No color"},
+		{Color: "#FF0000", Text: "Hex color"},
+		{Color: "not a color", Text: "Invalid color"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedHTML := `<blockquote data-mx-border-color="#2eb886">Pipeline passed<br></blockquote>` +
+		`<blockquote>No color<br></blockquote>` +
+		`<blockquote data-mx-border-color="#ff0000">Hex color<br></blockquote>` +
+		`<blockquote>Invalid color<br></blockquote>`
+	if part.Content.FormattedBody != expectedHTML {
+		t.Fatalf("unexpected formatted body: %q", part.Content.FormattedBody)
+	}
+	expectedColors := []string{"#2eb886", "", "#ff0000", ""}
+	if colors, ok := part.Extra["fi.mau.slack.attachment_colors"].([]string); !ok || !slices.Equal(colors, expectedColors) {
+		t.Fatalf("unexpected attachment colors: %#v", part.Extra["fi.mau.slack.attachment_colors"])
+	}
+}
+
+func TestSlackBlocksToMatrixAttachmentColorBlocks(t *testing.T) {
+	mc := testMessageConverter()
+	attachment := slack.Attachment{Color: "danger"}
+	attachment.Blocks.BlockSet = []slack.Block{
+		slack.NewSectionBlock(slack.NewTextBlockObject(slack.PlainTextType, "Pipeline failed", false, false), nil, nil),
+	}
+	part, err := mc.slackBlocksToMatrix(context.Background(), nil, nil, slack.Blocks{}, []slack.Attachment{attachment})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(part.Content.FormattedBody, `<blockquote data-mx-border-color="#a30200">`) {
+		t.Fatalf("unexpected formatted body: %q", part.Content.FormattedBody)
+	}
+	expectedColors := []string{"#a30200"}
+	if colors, ok := part.Extra["fi.mau.slack.attachment_colors"].([]string); !ok || !slices.Equal(colors, expectedColors) {
+		t.Fatalf("unexpected attachment colors: %#v", part.Extra["fi.mau.slack.attachment_colors"])
+	}
+}
+
+func TestSlackBlocksToMatrixAttachmentWithoutColor(t *testing.T) {
+	mc := testMessageConverter()
+	part, err := mc.slackBlocksToMatrix(context.Background(), nil, nil, slack.Blocks{}, []slack.Attachment{
+		{Text: "No color"},
+		{Color: "#12345", Text: "Invalid color"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(part.Content.FormattedBody, "data-mx-border-color") {
+		t.Fatalf("unexpected border color in formatted body: %q", part.Content.FormattedBody)
+	}
+	if part.Extra != nil {
+		t.Fatalf("unexpected extra content: %#v", part.Extra)
 	}
 }

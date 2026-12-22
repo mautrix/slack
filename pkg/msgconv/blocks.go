@@ -747,6 +747,37 @@ func (mc *MessageConverter) renderMessageUnfurlFallback(ctx context.Context, att
 	return htmlText.String()
 }
 
+// slackAttachmentColors are the hex values Slack uses for the named attachment colors.
+var slackAttachmentColors = map[string]string{
+	"good":    "#2eb886",
+	"warning": "#daa038",
+	"danger":  "#a30200",
+}
+
+var hexColorRegex = regexp.MustCompile(`^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$`)
+
+// normalizeAttachmentColor converts the color of a legacy attachment (the bar Slack draws on its left side)
+// into a lowercase #rrggbb string. Unset and unrecognized values return an empty string.
+func normalizeAttachmentColor(color string) string {
+	if hex, ok := slackAttachmentColors[color]; ok {
+		return hex
+	} else if !hexColorRegex.MatchString(color) {
+		return ""
+	}
+	color = strings.ToLower(color)
+	if len(color) == 4 {
+		color = string([]byte{'#', color[1], color[1], color[2], color[2], color[3], color[3]})
+	}
+	return color
+}
+
+func attachmentBlockquoteTag(color string) string {
+	if color == "" {
+		return "<blockquote>"
+	}
+	return fmt.Sprintf(`<blockquote data-mx-border-color="%s">`, color)
+}
+
 func isGiphyBlocks(blocks slack.Blocks) bool {
 	return len(blocks.BlockSet) == 2 &&
 		blocks.BlockSet[0].BlockType() == slack.MBTImage &&
@@ -774,6 +805,8 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 	mentions := &event.Mentions{}
 	urlPreviews := make([]*event.BeeperLinkPreview, 0)
 	var htmlText strings.Builder
+	var attachmentColors []string
+	hasAttachmentColor := false
 
 	htmlText.WriteString(mc.blocksToHTML(ctx, blocks, false, mentions))
 
@@ -785,16 +818,18 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 		if isImageAttachment(&attachment) {
 			continue
 		}
+		color := normalizeAttachmentColor(attachment.Color)
+		blockquoteTag := attachmentBlockquoteTag(color)
+		startLen := htmlText.Len()
 		if attachment.IsMsgUnfurl {
-			startLen := htmlText.Len()
 			for _, message_block := range attachment.MessageBlocks {
 				renderedAttachment := mc.blocksToHTML(ctx, message_block.Message.Blocks, true, mentions)
-				htmlText.WriteString(fmt.Sprintf("<blockquote><b>%s</b><br>%s<a href=\"%s\"><i>%s</i></a><br></blockquote>",
-					html.EscapeString(attachment.AuthorName), renderedAttachment, html.EscapeString(attachment.FromURL), html.EscapeString(attachment.Footer)))
+				htmlText.WriteString(fmt.Sprintf("%s<b>%s</b><br>%s<a href=\"%s\"><i>%s</i></a><br></blockquote>",
+					blockquoteTag, html.EscapeString(attachment.AuthorName), renderedAttachment, html.EscapeString(attachment.FromURL), html.EscapeString(attachment.Footer)))
 			}
 			if htmlText.Len() == startLen {
 				if fallback := mc.renderMessageUnfurlFallback(ctx, attachment, mentions); fallback != "" {
-					htmlText.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", fallback))
+					htmlText.WriteString(fmt.Sprintf("%s%s</blockquote>", blockquoteTag, fallback))
 				}
 			}
 		} else if attachment.FromURL != "" && attachment.OriginalURL != "" && (attachment.Title != "" || attachment.ImageURL == attachment.FromURL) && (len(attachment.Fields) == 0 || !attachment.IsAppUnfurl) && len(attachment.Actions) == 0 {
@@ -803,13 +838,13 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 		} else if len(attachment.Blocks.BlockSet) > 0 {
 			for _, message_block := range attachment.Blocks.BlockSet {
 				renderedAttachment, _ := mc.renderSlackBlock(ctx, message_block, mentions)
-				htmlText.WriteString(fmt.Sprintf("<blockquote>%s</blockquote>", renderedAttachment))
+				htmlText.WriteString(fmt.Sprintf("%s%s</blockquote>", blockquoteTag, renderedAttachment))
 			}
 		} else {
 			if len(attachment.Pretext) > 0 {
 				htmlText.WriteString(fmt.Sprintf("<p>%s</p>", mc.mrkdwnToMatrixHtml(ctx, attachment.Pretext, mentions)))
 			}
-			htmlText.WriteString(fmt.Sprintf("<blockquote>%s", mc.renderAttachmentFallback(ctx, attachment, mentions)))
+			htmlText.WriteString(fmt.Sprintf("%s%s", blockquoteTag, mc.renderAttachmentFallback(ctx, attachment, mentions)))
 			if len(attachment.Fields) > 0 {
 				var fieldBody string
 				var short = false
@@ -842,14 +877,23 @@ func (mc *MessageConverter) slackBlocksToMatrix(ctx context.Context, portal *bri
 			}
 			htmlText.WriteString("</blockquote>")
 		}
+		if htmlText.Len() > startLen {
+			attachmentColors = append(attachmentColors, color)
+			hasAttachmentColor = hasAttachmentColor || color != ""
+		}
 	}
 
 	content := format.HTMLToContent(htmlText.String())
 	tables.withTableBody(&content, htmlText.String())
 	content.Mentions = mentions
 	content.BeeperLinkPreviews = urlPreviews
-	return &bridgev2.ConvertedMessagePart{
+	part := &bridgev2.ConvertedMessagePart{
 		Type:    event.EventMessage,
 		Content: &content,
-	}, nil
+	}
+	if hasAttachmentColor {
+		// One entry per attachment rendered as a quote, in order, with an empty string for attachments without a color.
+		part.Extra = map[string]any{"fi.mau.slack.attachment_colors": attachmentColors}
+	}
+	return part, nil
 }
