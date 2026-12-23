@@ -67,16 +67,33 @@ func (mc *MessageConverter) ToMatrix(
 		output.ThreadRoot = ptr.Ptr(slackid.MakeMessageID(teamID, channelID, msg.ThreadTimestamp))
 	}
 	textPart := mc.makeTextPart(ctx, msg, portal, intent, client)
-	if textPart != nil {
-		output.Parts = append(output.Parts, textPart)
-	}
+	var fileParts, mediaParts []*bridgev2.ConvertedMessagePart
 	for i, file := range msg.Files {
 		// mode=tombstone seems to mean the file was deleted
 		if file.Mode == "tombstone" || isCanvas(&file) {
 			continue
 		}
 		partID := slackid.MakePartID(slackid.PartTypeFile, i, file.ID)
-		output.Parts = append(output.Parts, mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file))
+		part := mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file)
+		if mc.MSC4274Galleries && part.Content.MsgType.IsMedia() {
+			mediaParts = append(mediaParts, part)
+		} else {
+			fileParts = append(fileParts, part)
+		}
+	}
+	if len(mediaParts) > 1 {
+		galleryPart, captionMerged := makeGalleryPart(textPart, mediaParts)
+		if textPart != nil && !captionMerged {
+			output.Parts = append(output.Parts, textPart)
+		}
+		output.Parts = append(output.Parts, galleryPart)
+		output.Parts = append(output.Parts, fileParts...)
+	} else {
+		if textPart != nil {
+			output.Parts = append(output.Parts, textPart)
+		}
+		output.Parts = append(output.Parts, mediaParts...)
+		output.Parts = append(output.Parts, fileParts...)
 	}
 	for i, att := range msg.Attachments {
 		if !isImageAttachment(&att) {
@@ -165,8 +182,12 @@ func (mc *MessageConverter) EditToMatrix(
 	modifiedPart := mc.makeTextPart(ctx, msg, portal, intent, client)
 	var addedParts []*bridgev2.ConvertedMessagePart
 	captionMerged := false
+	wasGallery := meta.IsGallery
+	if wasGallery {
+		modifiedPart, captionMerged = mc.editGalleryFiles(ctx, portal, intent, client, msg.Files, modifiedPart, meta)
+	}
 	for i, file := range msg.Files {
-		if isCanvas(&file) {
+		if wasGallery || isCanvas(&file) {
 			continue
 		}
 		partID := slackid.MakePartID(slackid.PartTypeFile, i, file.ID)
@@ -253,6 +274,75 @@ func (mc *MessageConverter) EditToMatrix(
 		}
 	}
 	return output, nil
+}
+
+func (mc *MessageConverter) editGalleryFiles(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	intent bridgev2.MatrixAPI,
+	client *slack.Client,
+	files []slack.File,
+	modifiedPart *bridgev2.ConvertedMessagePart,
+	meta *slackid.MessageMetadata,
+) (*bridgev2.ConvertedMessagePart, bool) {
+	var remaining []*bridgev2.ConvertedMessagePart
+	for i, file := range files {
+		if file.Mode == "tombstone" || isCanvas(&file) {
+			continue
+		}
+		part := mc.slackFileToMatrix(ctx, portal, intent, client, slackid.MakePartID(slackid.PartTypeFile, i, file.ID), &file)
+		if part.Content.MsgType.IsMedia() {
+			remaining = append(remaining, part)
+		}
+	}
+	if len(remaining) > 1 {
+		galleryPart, captionMerged := makeGalleryPart(modifiedPart, remaining)
+		meta.CaptionMerged = captionMerged
+		return galleryPart, captionMerged
+	}
+	meta.IsGallery = false
+	if len(remaining) == 1 {
+		remaining[0].ID = ""
+		if modifiedPart != nil && modifiedPart.Content.MsgType == event.MsgText {
+			meta.CaptionMerged = true
+			return bridgev2.MergeCaption(modifiedPart, remaining[0]), true
+		}
+		meta.CaptionMerged = false
+		return remaining[0], false
+	}
+	meta.CaptionMerged = false
+	return modifiedPart, false
+}
+
+func makeGalleryPart(textPart *bridgev2.ConvertedMessagePart, mediaParts []*bridgev2.ConvertedMessagePart) (*bridgev2.ConvertedMessagePart, bool) {
+	items := make([]*event.MessageEventContent, len(mediaParts))
+	for i, part := range mediaParts {
+		item := *part.Content
+		item.UnstableGalleryItemType = item.MsgType
+		item.MsgType = ""
+		items[i] = &item
+	}
+	content := &event.MessageEventContent{
+		MsgType:              event.MsgUnstableGallery,
+		UnstableGalleryItems: items,
+	}
+	captionMerged := false
+	if textPart != nil && textPart.Content.MsgType == event.MsgText {
+		content.Body = textPart.Content.Body
+		content.Format = textPart.Content.Format
+		content.FormattedBody = textPart.Content.FormattedBody
+		content.Mentions = textPart.Content.Mentions
+		content.BeeperLinkPreviews = textPart.Content.BeeperLinkPreviews
+		captionMerged = true
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type:    event.EventMessage,
+		Content: content,
+		DBMetadata: &slackid.MessageMetadata{
+			CaptionMerged: captionMerged,
+			IsGallery:     true,
+		},
+	}, captionMerged
 }
 
 func imageBlockPartIDs(blocks slack.Blocks) []networkid.PartID {
