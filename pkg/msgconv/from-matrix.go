@@ -18,11 +18,11 @@ package msgconv
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"image"
-	"io"
 	"os"
 	"slices"
 	"strings"
@@ -45,14 +45,20 @@ var (
 	ErrMediaOnlyEditCaption = errors.New("only media message caption can be edited")
 )
 
+const msgGallery event.MessageType = "m.gallery"
+
 func isMediaMsgtype(msgType event.MessageType) bool {
 	return msgType == event.MsgImage || msgType == event.MsgAudio || msgType == event.MsgVideo || msgType == event.MsgFile
 }
 
+func isGalleryMsgtype(msgType event.MessageType) bool {
+	return msgType == event.MsgUnstableGallery || msgType == msgGallery
+}
+
 type ConvertedSlackMessage struct {
-	SendReq    slack.MsgOption
-	FileUpload *slack.UploadFileParameters
-	FileShare  *slack.ShareFileParams
+	SendReq      slack.MsgOption
+	FileComplete *slack.CompleteUploadExternalParameters
+	FileShare    *slack.ShareFileParams
 
 	// FallbackSendReq is SendReq with the native tables rendered as code blocks. It is only
 	// set when SendReq has table blocks, to retry the message if Slack rejects them.
@@ -74,8 +80,6 @@ func (mc *MessageConverter) ToSlack(
 	origSender *bridgev2.OrigSender,
 	isRealUser bool,
 ) (conv *ConvertedSlackMessage, err error) {
-	log := zerolog.Ctx(ctx)
-
 	if evt.Type == event.EventSticker {
 		// Slack doesn't have stickers, just bridge stickers as images
 		content.MsgType = event.MsgImage
@@ -86,6 +90,11 @@ func (mc *MessageConverter) ToSlack(
 		if isMediaMsgtype(content.MsgType) {
 			content.MsgType = event.MsgText
 			if content.FileName == "" || content.FileName == content.Body {
+				return nil, ErrMediaOnlyEditCaption
+			}
+		} else if isGalleryMsgtype(content.MsgType) {
+			content.MsgType = event.MsgText
+			if content.Body == "" && content.FormattedBody == "" {
 				return nil, ErrMediaOnlyEditCaption
 			}
 		}
@@ -152,64 +161,53 @@ func (mc *MessageConverter) ToSlack(
 		}
 		return converted, nil
 	case event.MsgAudio, event.MsgFile, event.MsgImage, event.MsgVideo:
-		var convErr error
-		err = mc.Bridge.Bot.DownloadMediaToFile(ctx, content.URL, content.File, false, func(file *os.File) error {
-			conv, convErr = mc.fileToSlack(ctx, client, portal, content, threadRootID, isRealUser, file)
-			return convErr
-		})
-		if convErr != nil {
-			return nil, convErr
-		} else if err != nil {
-			log.Err(err).Msg("Failed to download Matrix attachment")
-			return nil, ErrMediaDownloadFailed
+		return mc.filesToSlack(ctx, client, portal, content, []*event.MessageEventContent{content}, threadRootID, isRealUser)
+	case event.MsgUnstableGallery, msgGallery:
+		items := content.GalleryItems
+		if len(items) == 0 {
+			items = content.UnstableGalleryItems
 		}
-		return conv, nil
+		return mc.filesToSlack(ctx, client, portal, content, items, threadRootID, isRealUser)
 	default:
 		return nil, ErrUnknownMsgType
 	}
 }
 
-const maxInMemoryFileSize = 100 * 1024 * 1024
-
-func (mc *MessageConverter) fileToSlack(
+func uploadFileToSlack(
 	ctx context.Context,
 	client *slack.Client,
-	portal *bridgev2.Portal,
 	content *event.MessageEventContent,
-	threadRootID string,
 	isRealUser bool,
 	file *os.File,
-) (*ConvertedSlackMessage, error) {
+) (string, string, error) {
 	log := zerolog.Ctx(ctx)
 	stat, err := file.Stat()
 	if err != nil {
 		log.Err(err).Msg("Failed to stat Matrix attachment")
-		return nil, ErrMediaDownloadFailed
+		return "", "", ErrMediaDownloadFailed
 	}
-	var filename, caption, captionHTML, subtype string
-	if content.FileName == "" || content.FileName == content.Body {
-		filename = content.Body
-	} else {
-		filename = content.FileName
-		caption = content.Body
-		captionHTML = content.FormattedBody
+	filename := cmp.Or(content.GetFileName(), "file")
+	var mimeType, subtype string
+	if content.Info != nil {
+		mimeType = content.Info.MimeType
 	}
 	size := stat.Size()
-	if content.MSC3245Voice != nil && content.Info.MimeType != "audio/webm; codecs=opus" && content.Info.MimeType != "audio/mp4" && ffmpeg.Supported() {
+	if content.MSC3245Voice != nil && mimeType != "audio/webm; codecs=opus" && mimeType != "audio/mp4" && ffmpeg.Supported() {
 		replFile, err := ffmpeg.ConvertPath(ctx, file.Name(), ".webm", []string{"-f", "ogg"}, []string{"-c:a", "copy"}, true)
 		if err != nil {
 			log.Err(err).Msg("Failed to convert voice message")
-			return nil, ErrMediaConvertFailed
+			return "", "", ErrMediaConvertFailed
 		}
 		// Slack web will upload a webm/opus audio file with a .m4a extension.
 		// Slack servers appear to then convert it to m4a with aac.
 		filename += ".m4a"
-		content.Info.MimeType = "audio/webm; codecs=opus"
+		mimeType = "audio/webm; codecs=opus"
 		subtype = "slack_audio"
 		file, err = os.Open(replFile)
 		if err != nil {
+			_ = os.Remove(replFile)
 			log.Err(err).Msg("Failed to open converted voice message")
-			return nil, ErrMediaConvertFailed
+			return "", "", ErrMediaConvertFailed
 		}
 		defer func() {
 			_ = file.Close()
@@ -218,37 +216,34 @@ func (mc *MessageConverter) fileToSlack(
 		info, err := file.Stat()
 		if err != nil {
 			log.Err(err).Msg("Failed to stat converted voice message")
-			return nil, ErrMediaConvertFailed
+			return "", "", ErrMediaConvertFailed
 		}
 		size = info.Size()
-	} else if content.MSC3245Voice != nil && (content.Info.MimeType == "audio/webm; codecs=opus" || content.Info.MimeType == "audio/mp4") {
+	} else if content.MSC3245Voice != nil && (mimeType == "audio/webm; codecs=opus" || mimeType == "audio/mp4") {
 		subtype = "slack_audio"
 		if !strings.HasSuffix(filename, ".m4a") {
 			filename += ".m4a"
 		}
 	}
-	_, channelID := slackid.ParsePortalID(portal.ID)
 	if !isRealUser {
-		if size > maxInMemoryFileSize {
-			return nil, bridgev2.ErrMediaTooLarge
-		}
-		data, err := io.ReadAll(file)
+		resp, err := client.GetUploadURLExternalContext(ctx, slack.GetUploadURLExternalParameters{
+			FileName: filename,
+			FileSize: int(size),
+		})
 		if err != nil {
-			log.Err(err).Msg("Failed to read Matrix attachment")
-			return nil, ErrMediaDownloadFailed
+			log.Err(err).Msg("Failed to get file upload URL")
+			return "", "", ErrMediaUploadFailed
 		}
-		fileUpload := &slack.UploadFileParameters{
-			Filename:        filename,
-			Reader:          bytes.NewReader(data),
-			FileSize:        len(data),
-			Channel:         channelID,
-			ThreadTimestamp: threadRootID,
+		err = client.UploadToURL(ctx, slack.UploadToURLParameters{
+			UploadURL: resp.UploadURL,
+			Reader:    file,
+			Filename:  filename,
+		})
+		if err != nil {
+			log.Err(err).Msg("Failed to upload file")
+			return "", "", ErrMediaUploadFailed
 		}
-		// TODO support broadcast outside thread flag
-		if caption != "" {
-			fileUpload.InitialComment = caption
-		}
-		return &ConvertedSlackMessage{FileUpload: fileUpload}, nil
+		return resp.FileID, filename, nil
 	} else {
 		resp, err := client.GetFileUploadURL(ctx, slack.GetFileUploadURLParameters{
 			Filename: filename,
@@ -257,35 +252,102 @@ func (mc *MessageConverter) fileToSlack(
 		})
 		if err != nil {
 			log.Err(err).Msg("Failed to get file upload URL")
-			return nil, ErrMediaUploadFailed
+			return "", "", ErrMediaUploadFailed
 		}
-		err = client.UploadToURLReader(ctx, resp, content.Info.MimeType, file, size)
+		err = client.UploadToURLReader(ctx, resp, mimeType, file, size)
 		if err != nil {
 			log.Err(err).Msg("Failed to upload file")
-			return nil, ErrMediaUploadFailed
+			return "", "", ErrMediaUploadFailed
 		}
 		err = client.CompleteFileUpload(ctx, resp)
 		if err != nil {
 			log.Err(err).Msg("Failed to complete file upload")
-			return nil, ErrMediaUploadFailed
+			return "", "", ErrMediaUploadFailed
 		}
-		var block slack.Block
-		if captionHTML != "" {
-			block = mc.MatrixHTMLParser.Parse(ctx, content.FormattedBody, content.Mentions, portal)
-		} else if caption != "" {
-			block = slack.NewRichTextBlock("", slack.NewRichTextSection(slack.NewRichTextSectionTextElement(caption, nil)))
-		}
-		fileShare := &slack.ShareFileParams{
-			Files:     []string{resp.File},
-			Channel:   channelID,
-			ThreadTS:  threadRootID,
-			Broadcast: content.BeeperBroadcastOutsideThread,
-		}
-		if block != nil {
-			fileShare.Blocks = []slack.Block{block}
-		}
-		return &ConvertedSlackMessage{FileShare: fileShare}, nil
+		return resp.File, filename, nil
 	}
+}
+
+func (mc *MessageConverter) filesToSlack(
+	ctx context.Context,
+	client *slack.Client,
+	portal *bridgev2.Portal,
+	content *event.MessageEventContent,
+	items []*event.MessageEventContent,
+	threadRootID string,
+	isRealUser bool,
+) (*ConvertedSlackMessage, error) {
+	log := zerolog.Ctx(ctx)
+	var fileIDs []string
+	var fileSummaries []slack.FileSummary
+	for _, item := range items {
+		if item == nil || (item.URL == "" && item.File == nil) {
+			continue
+		}
+		if itemType := cmp.Or(item.MsgType, item.UnstableGalleryItemType); itemType != "" && !isMediaMsgtype(itemType) {
+			continue
+		}
+		var uploadErr error
+		err := mc.Bridge.Bot.DownloadMediaToFile(ctx, item.URL, item.File, false, func(file *os.File) error {
+			var fileID, filename string
+			fileID, filename, uploadErr = uploadFileToSlack(ctx, client, item, isRealUser, file)
+			if uploadErr == nil {
+				if isRealUser {
+					fileIDs = append(fileIDs, fileID)
+				} else {
+					fileSummaries = append(fileSummaries, slack.FileSummary{ID: fileID, Title: filename})
+				}
+			}
+			return uploadErr
+		})
+		if uploadErr != nil {
+			return nil, uploadErr
+		} else if err != nil {
+			log.Err(err).Msg("Failed to download Matrix attachment")
+			return nil, ErrMediaDownloadFailed
+		}
+	}
+	if len(fileIDs) == 0 && len(fileSummaries) == 0 {
+		return nil, ErrUnknownMsgType
+	}
+
+	var caption, captionHTML string
+	if isGalleryMsgtype(content.MsgType) {
+		caption = content.Body
+		if content.Format == event.FormatHTML {
+			captionHTML = content.FormattedBody
+		}
+	} else if content.FileName != "" && content.FileName != content.Body {
+		caption = content.Body
+		captionHTML = content.FormattedBody
+	}
+	_, channelID := slackid.ParsePortalID(portal.ID)
+	if !isRealUser {
+		return &ConvertedSlackMessage{
+			FileComplete: &slack.CompleteUploadExternalParameters{
+				Files:           fileSummaries,
+				Channel:         channelID,
+				ThreadTimestamp: threadRootID,
+				InitialComment:  caption,
+			},
+		}, nil
+	}
+	var block slack.Block
+	if captionHTML != "" {
+		block = mc.MatrixHTMLParser.Parse(ctx, captionHTML, content.Mentions, portal)
+	} else if caption != "" {
+		block = slack.NewRichTextBlock("", slack.NewRichTextSection(slack.NewRichTextSectionTextElement(caption, nil)))
+	}
+	fileShare := &slack.ShareFileParams{
+		Files:     fileIDs,
+		Channel:   channelID,
+		ThreadTS:  threadRootID,
+		Broadcast: content.BeeperBroadcastOutsideThread,
+	}
+	if block != nil {
+		fileShare.Blocks = []slack.Block{block}
+	}
+	return &ConvertedSlackMessage{FileShare: fileShare}, nil
 }
 
 func (mc *MessageConverter) uploadMedia(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data []byte, content *event.MessageEventContent) error {
