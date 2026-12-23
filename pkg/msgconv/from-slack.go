@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,7 +67,8 @@ func (mc *MessageConverter) ToMatrix(
 		teamID, channelID := slackid.ParsePortalID(portal.ID)
 		output.ThreadRoot = ptr.Ptr(slackid.MakeMessageID(teamID, channelID, msg.ThreadTimestamp))
 	}
-	textPart := mc.makeTextPart(ctx, msg, portal, intent, client)
+	pollPart := mc.makePollPart(ctx, portal, msg, msg.BotID, msg.IsEphemeral)
+	textPart := mc.makeTextPart(ctx, msg, portal, intent, client, msg.IsEphemeral, pollPart != nil)
 	if textPart != nil {
 		output.Parts = append(output.Parts, textPart)
 	}
@@ -103,6 +105,9 @@ func (mc *MessageConverter) ToMatrix(
 		}
 	}
 	output.Parts = append(output.Parts, imageBlockParts...)
+	if pollPart != nil {
+		output.Parts = append(output.Parts, pollPart)
+	}
 	if msg.SubType == slack.MsgSubTypeThreadBroadcast {
 		for _, part := range output.Parts {
 			part.Content.BeeperBroadcastOutsideThread = true
@@ -128,6 +133,7 @@ func (mc *MessageConverter) EditToMatrix(
 	msg *slack.Msg,
 	origMsg *slack.Msg,
 	existing []*database.Message,
+	eventTS time.Time,
 ) (*bridgev2.ConvertedEdit, error) {
 	editTargetPart := existing[0]
 	if textPartIdx := slices.IndexFunc(existing, func(part *database.Message) bool { return part.PartID == "" }); textPartIdx >= 0 {
@@ -162,7 +168,18 @@ func (mc *MessageConverter) EditToMatrix(
 			}
 		}
 	}
-	modifiedPart := mc.makeTextPart(ctx, msg, portal, intent, client)
+	existingPoll, hasExistingPoll := existingMap[PollPartID]
+	var existingPollMeta *slackid.PollMetadata
+	if hasExistingPoll {
+		existingPollMeta = existingPoll.Metadata.(*slackid.MessageMetadata).Poll
+	}
+	isEphemeral := msg.IsEphemeral || (origMsg != nil && origMsg.IsEphemeral) || (existingPollMeta != nil && existingPollMeta.IsEphemeral)
+	botID := msg.BotID
+	if botID == "" && existingPollMeta != nil {
+		botID = existingPollMeta.BotID
+	}
+	pollPart := mc.makePollPart(ctx, portal, msg, botID, isEphemeral)
+	modifiedPart := mc.makeTextPart(ctx, msg, portal, intent, client, isEphemeral, pollPart != nil)
 	var addedParts []*bridgev2.ConvertedMessagePart
 	captionMerged := false
 	for i, file := range msg.Files {
@@ -245,6 +262,45 @@ func (mc *MessageConverter) EditToMatrix(
 		}
 		addedParts = append(addedParts, part)
 	}
+	hasPollVotes := slices.ContainsFunc(existing, func(part *database.Message) bool {
+		return strings.HasPrefix(string(part.PartID), PollVotePartPrefix)
+	})
+	samePoll := hasExistingPoll && pollPart != nil && !hasPollVotes && existingPollMeta != nil &&
+		existingPollMeta.Question == pollPart.DBMetadata.(*slackid.MessageMetadata).Poll.Question &&
+		slices.EqualFunc(
+			existingPollMeta.Actions,
+			pollPart.DBMetadata.(*slackid.MessageMetadata).Poll.Actions,
+			func(a, b *slackid.PollAction) bool { return a != nil && b != nil && *a == *b },
+		)
+	if !samePoll {
+		if hasExistingPoll {
+			for _, part := range existing {
+				if !strings.HasPrefix(string(part.PartID), PollVotePartPrefix) {
+					continue
+				}
+				if err := portal.Bridge.DB.Message.Delete(ctx, part.RowID); err != nil {
+					zerolog.Ctx(ctx).Err(err).Str("part_id", string(part.PartID)).Msg("Failed to delete poll vote")
+				}
+			}
+			removed, err := mc.removePollPart(ctx, portal, intent, existingPoll, eventTS, pollPart != nil)
+			if err != nil {
+				return nil, err
+			}
+			if !removed {
+				output.DeletedParts = append(output.DeletedParts, existingPoll)
+			}
+		}
+		if pollPart != nil {
+			if msg.Username != "" {
+				pollPart.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+					ID:          msg.Username,
+					Displayname: msg.Username,
+				}
+			}
+			pollPart.Content.BeeperBroadcastOutsideThread = msg.SubType == slack.MsgSubTypeThreadBroadcast
+			addedParts = append(addedParts, pollPart)
+		}
+	}
 	if len(addedParts) > 0 {
 		output.AddedParts = &bridgev2.ConvertedMessage{Parts: addedParts}
 		if msg.ThreadTimestamp != "" && msg.ThreadTimestamp != msg.Timestamp {
@@ -253,6 +309,32 @@ func (mc *MessageConverter) EditToMatrix(
 		}
 	}
 	return output, nil
+}
+
+func (mc *MessageConverter) removePollPart(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, part *database.Message, ts time.Time, replacing bool) (bool, error) {
+	log := zerolog.Ctx(ctx).With().Stringer("poll_mxid", part.MXID).Logger()
+	if !part.HasFakeMXID() {
+		_, err := intent.SendMessage(ctx, portal.MXID, event.EventRedaction, &event.Content{
+			Parsed: &event.RedactionEventContent{
+				Redacts:               part.MXID,
+				DontRenderPlaceholder: true,
+			},
+		}, &bridgev2.MatrixSendExtra{
+			Timestamp:   ts,
+			MessageMeta: part,
+		})
+		if err != nil {
+			log.Err(err).Msg("Failed to redact poll part of answered prompt")
+			return false, nil
+		}
+	}
+	if err := portal.Bridge.DB.Message.Delete(ctx, part.RowID); err != nil {
+		log.Err(err).Msg("Failed to delete poll part of answered prompt from database")
+		if replacing {
+			return false, fmt.Errorf("failed to delete poll part from database: %w", err)
+		}
+	}
+	return true, nil
 }
 
 func imageBlockPartIDs(blocks slack.Blocks) []networkid.PartID {
@@ -302,7 +384,7 @@ func (mc *MessageConverter) imageBlocksToMatrix(
 	return parts
 }
 
-func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client) *bridgev2.ConvertedMessagePart {
+func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client, isEphemeral, hasPoll bool) *bridgev2.ConvertedMessagePart {
 	var text string
 	if msg.Text != "" {
 		text = msg.Text
@@ -319,6 +401,7 @@ func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, po
 	}
 	var textPart *bridgev2.ConvertedMessagePart
 	ctx = context.WithValue(ctx, contextKeyMessageFiles, msg.Files)
+	ctx = context.WithValue(ctx, contextKeyHasPoll, hasPoll)
 	if len(msg.Blocks.BlockSet) != 0 || len(msg.Attachments) != 0 {
 		textPart = mc.trySlackBlocksToMatrix(ctx, portal, intent, msg.Blocks, msg.Attachments)
 	} else if text != "" {
@@ -338,6 +421,9 @@ func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, po
 				textPart.Content.Body += fmt.Sprintf("\n\nJoin via the Slack app: https://app.slack.com/client/%s/%s", teamID, channelID)
 				textPart.Content.FormattedBody += fmt.Sprintf(`<p><a href="https://app.slack.com/client/%s/%s">Click here to join via the Slack app</a></p>`, teamID, channelID)
 			}
+		}
+		if isEphemeral && textPart.Content.MsgType == event.MsgText {
+			textPart.Content.MsgType = event.MsgNotice
 		}
 	}
 	renderedCanvases := make(exmaps.Set[string])
@@ -717,5 +803,186 @@ func mimeToMsgType(mime string) event.MessageType {
 		return event.MsgAudio
 	} else {
 		return event.MsgFile
+	}
+}
+
+const PollPartID networkid.PartID = "poll"
+
+const (
+	PollVotePartPrefix = "vote:"
+	maxPollAnswers     = 20
+)
+
+func blockButtonPollAction(attachmentID, blockID string, button *slack.ButtonBlockElement) *slackid.PollAction {
+	if button == nil || button.URL != "" || button.Text == nil || button.Confirm != nil {
+		return nil
+	}
+	return &slackid.PollAction{
+		IsBlock:      true,
+		AttachmentID: attachmentID,
+		BlockID:      blockID,
+		ActionID:     button.ActionID,
+		Type:         string(slack.METButton),
+		Text:         button.Text.Text,
+		Value:        button.Value,
+	}
+}
+
+func blockPollActions(blocks slack.Blocks, attachmentID string) (actions []*slackid.PollAction) {
+	for _, block := range blocks.BlockSet {
+		switch b := block.(type) {
+		case *slack.ActionBlock:
+			if b.Elements == nil {
+				continue
+			}
+			for _, element := range b.Elements.ElementSet {
+				button, ok := element.(*slack.ButtonBlockElement)
+				if !ok {
+					continue
+				}
+				if act := blockButtonPollAction(attachmentID, b.BlockID, button); act != nil {
+					actions = append(actions, act)
+				}
+			}
+		case *slack.SectionBlock:
+			if b.Accessory == nil {
+				continue
+			}
+			if act := blockButtonPollAction(attachmentID, b.BlockID, b.Accessory.ButtonElement); act != nil {
+				actions = append(actions, act)
+			}
+		}
+	}
+	return
+}
+
+func firstBlockText(blocks slack.Blocks) string {
+	for _, block := range blocks.BlockSet {
+		switch b := block.(type) {
+		case *slack.HeaderBlock:
+			if b.Text != nil && b.Text.Text != "" {
+				return b.Text.Text
+			}
+		case *slack.SectionBlock:
+			if b.Text != nil && b.Text.Text != "" {
+				return b.Text.Text
+			}
+		}
+	}
+	return ""
+}
+
+func attachmentPollActions(att *slack.Attachment) (actions []*slackid.PollAction) {
+	for _, action := range att.Actions {
+		if action.Confirm != nil {
+			continue
+		}
+		makeAction := func(text, value string) *slackid.PollAction {
+			return &slackid.PollAction{
+				AttachmentID: att.IDString(),
+				CallbackID:   att.CallbackID,
+				Name:         action.Name,
+				Type:         string(action.Type),
+				Text:         text,
+				Value:        value,
+			}
+		}
+		switch {
+		case action.Type == "button" && action.URL == "":
+			actions = append(actions, makeAction(action.Text, action.Value))
+		case action.Type == "select" && (action.DataSource == "" || action.DataSource == "static"):
+			for _, opt := range action.Options {
+				actions = append(actions, makeAction(opt.Text, opt.Value))
+			}
+			for _, group := range action.OptionGroups {
+				for _, opt := range group.Options {
+					actions = append(actions, makeAction(fmt.Sprintf("%s: %s", group.Text, opt.Text), opt.Value))
+				}
+			}
+		}
+	}
+	return
+}
+
+func (mc *MessageConverter) makePollPart(ctx context.Context, portal *bridgev2.Portal, msg *slack.Msg, botID string, isEphemeral bool) *bridgev2.ConvertedMessagePart {
+	if !mc.ExtEvPolls || !isEphemeral || botID == "" || portal == nil || portal.Receiver == "" {
+		return nil
+	}
+	meta := &slackid.PollMetadata{BotID: botID, IsEphemeral: isEphemeral}
+	type attachmentActions struct {
+		att     slack.Attachment
+		actions []*slackid.PollAction
+	}
+	var perAttachment []attachmentActions
+	for _, att := range msg.Attachments {
+		actions := append(attachmentPollActions(&att), blockPollActions(att.Blocks, att.IDString())...)
+		if len(actions) > 0 {
+			perAttachment = append(perAttachment, attachmentActions{att: att, actions: actions})
+		}
+	}
+	question := msg.Text
+	if len(perAttachment) == 1 {
+		if attQuestion := cmp.Or(perAttachment[0].att.Text, firstBlockText(perAttachment[0].att.Blocks)); attQuestion != "" {
+			question = attQuestion
+		}
+		meta.Actions = append(meta.Actions, perAttachment[0].actions...)
+	} else {
+		for _, item := range perAttachment {
+			prefix := mc.mrkdwnToPlainText(ctx, cmp.Or(item.att.Title, item.att.Text))
+			for _, act := range item.actions {
+				if prefix != "" {
+					act.Label = fmt.Sprintf("%s: %s", prefix, act.Text)
+				}
+				meta.Actions = append(meta.Actions, act)
+			}
+		}
+	}
+	meta.Actions = append(meta.Actions, blockPollActions(msg.Blocks, "")...)
+	if len(meta.Actions) == 0 || len(meta.Actions) > maxPollAnswers {
+		return nil
+	}
+	if question == "" {
+		question = firstBlockText(msg.Blocks)
+	}
+	question = cmp.Or(mc.mrkdwnToPlainText(ctx, question), "Choose an option")
+	meta.Question = question
+	optionsListText := make([]string, len(meta.Actions))
+	optionsListHTML := make([]string, len(meta.Actions))
+	msc3381Answers := make([]map[string]any, len(meta.Actions))
+	for i, action := range meta.Actions {
+		label := cmp.Or(action.Label, action.Text)
+		optionsListText[i] = fmt.Sprintf("%d. %s", i+1, label)
+		optionsListHTML[i] = fmt.Sprintf("<li>%s</li>", event.TextToHTML(label))
+		msc3381Answers[i] = map[string]any{
+			"id":                      strconv.Itoa(i),
+			"org.matrix.msc1767.text": label,
+		}
+	}
+	body := fmt.Sprintf("%s\n\n%s", question, strings.Join(optionsListText, "\n"))
+	formattedBody := fmt.Sprintf("<p>%s</p><ol>%s</ol>", event.TextToHTML(question), strings.Join(optionsListHTML, ""))
+	return &bridgev2.ConvertedMessagePart{
+		ID:   PollPartID,
+		Type: event.EventUnstablePollStart,
+		Content: &event.MessageEventContent{
+			MsgType:       event.MsgText,
+			Body:          body,
+			Format:        event.FormatHTML,
+			FormattedBody: formattedBody,
+		},
+		Extra: map[string]any{
+			"org.matrix.msc1767.message": []map[string]any{
+				{"mimetype": "text/html", "body": formattedBody},
+				{"mimetype": "text/plain", "body": body},
+			},
+			"org.matrix.msc3381.poll.start": map[string]any{
+				"kind":           "org.matrix.msc3381.poll.disclosed",
+				"max_selections": 1,
+				"question": map[string]any{
+					"org.matrix.msc1767.text": question,
+				},
+				"answers": msc3381Answers,
+			},
+		},
+		DBMetadata: &slackid.MessageMetadata{Poll: meta},
 	}
 }

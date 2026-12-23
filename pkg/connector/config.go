@@ -40,6 +40,7 @@ type Config struct {
 	ParticipantSyncOnlyOnCreate bool `yaml:"participant_sync_only_on_create"`
 	MuteChannelsByDefault       bool `yaml:"mute_channels_by_default"`
 	DMOnly                      bool `yaml:"dm_only"`
+	ExtEvPolls                  bool `yaml:"extev_polls"`
 
 	Backfill BackfillConfig `yaml:"backfill"`
 
@@ -136,5 +137,6 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "participant_sync_only_on_create")
 	helper.Copy(up.Bool, "mute_channels_by_default")
 	helper.Copy(up.Bool, "dm_only")
+	helper.Copy(up.Bool, "extev_polls")
 	helper.Copy(up.Int, "backfill", "conversation_count")
 }

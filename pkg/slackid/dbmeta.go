@@ -40,6 +40,27 @@ type UserLoginMetadata struct {
 }
 
 type MessageMetadata struct {
-	CaptionMerged bool   `json:"caption_merged"`
-	LastEditTS    string `json:"last_edit_ts"`
+	CaptionMerged bool          `json:"caption_merged"`
+	LastEditTS    string        `json:"last_edit_ts"`
+	Poll          *PollMetadata `json:"poll,omitempty"`
+}
+
+type PollMetadata struct {
+	BotID       string        `json:"bot_id"`
+	IsEphemeral bool          `json:"is_ephemeral,omitempty"`
+	Question    string        `json:"question,omitempty"`
+	Actions     []*PollAction `json:"actions"`
+}
+
+type PollAction struct {
+	IsBlock      bool   `json:"is_block,omitempty"`
+	AttachmentID string `json:"attachment_id,omitempty"`
+	CallbackID   string `json:"callback_id,omitempty"`
+	BlockID      string `json:"block_id,omitempty"`
+	ActionID     string `json:"action_id,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Type         string `json:"type"`
+	Text         string `json:"text"`
+	Label        string `json:"label,omitempty"`
+	Value        string `json:"value,omitempty"`
 }

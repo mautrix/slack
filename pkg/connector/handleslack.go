@@ -38,6 +38,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-slack/pkg/msgconv"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
@@ -301,6 +302,15 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 			sender = evt.Room.CreatedBy
 		}
 		meta, metaErr = s.makeEventMeta(ctx, evt.Channel, nil, sender, "")
+		if metaErr == nil && meta.PortalKey.Receiver == "" && (evt.IsEphemeral || (evt.SubMessage != nil && evt.SubMessage.IsEphemeral)) {
+			zerolog.Ctx(ctx).Debug().
+				Str("channel_id", evt.Channel).
+				Str("message_ts", evt.Timestamp).
+				Str("message_sender", sender).
+				Str("subtype", evt.SubType).
+				Msg("Ignoring ephemeral message in shared portal")
+			return nil, nil
+		}
 		meta.CreatePortal = true
 		if evt.ThreadTimestamp != "" && evt.ThreadTimestamp != evt.Timestamp && strings.HasPrefix(evt.Channel, "D") {
 			if evt.User != s.UserID && metaErr == nil {
@@ -325,12 +335,14 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 				Str("message_id", string(slackid.MakeMessageID(s.TeamID, evt.Channel, evt.Timestamp))).
 				Str("message_sender", sender).
 				Str("subtype", evt.SubType).
-				Bool("hidden", evt.Hidden)
+				Bool("hidden", evt.Hidden).
+				Bool("is_ephemeral", evt.IsEphemeral)
 			if evt.SubMessage != nil {
 				c = c.
 					Str("sub_message_user", evt.SubMessage.User).
 					Str("sub_message_bot_id", evt.SubMessage.BotID).
-					Str("sub_message_subtype", evt.SubMessage.SubType)
+					Str("sub_message_subtype", evt.SubMessage.SubType).
+					Bool("sub_message_is_ephemeral", evt.SubMessage.IsEphemeral)
 			}
 			return c
 		})
@@ -613,9 +625,15 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 		meta.Sender = bridgev2.EventSender{ForceEditOrigSender: true}
 	}
 	if meta.Type == bridgev2.RemoteEventMessageRemove {
+		targetMessage := slackid.MakeMessageID(s.TeamID, evt.Channel, evt.DeletedTimestamp)
+		meta.PreHandleWithResultFunc = nil
+		meta.PreHandleFunc = func(ctx context.Context, portal *bridgev2.Portal) {
+			s.deletePollVotes(ctx, portal, targetMessage)
+		}
 		return &simplevent.MessageRemove{
-			EventMeta:     meta,
-			TargetMessage: slackid.MakeMessageID(s.TeamID, evt.Channel, evt.DeletedTimestamp),
+			EventMeta:       meta,
+			TargetMessage:   targetMessage,
+			HidePlaceholder: evt.IsEphemeral || (evt.PreviousMessage != nil && evt.PreviousMessage.IsEphemeral),
 		}
 	}
 	msg := &simplevent.Message[*slack.MessageEvent]{
@@ -701,12 +719,15 @@ func (s *SlackClient) convertMessage(ctx context.Context, portal *bridgev2.Porta
 }
 
 func (s *SlackClient) convertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, evt *slack.MessageEvent) (*bridgev2.ConvertedEdit, error) {
-	converted, err := s.Main.MsgConv.EditToMatrix(ctx, portal, intent, s.UserLogin, evt.SubMessage, evt.PreviousMessage, existing)
+	converted, err := s.Main.MsgConv.EditToMatrix(ctx, portal, intent, s.UserLogin, evt.SubMessage, evt.PreviousMessage, existing, slackid.ParseSlackTimestamp(evt.EventTimestamp))
 	if err != nil || converted == nil || !isTombstoneChange(evt) {
 		return converted, err
 	}
 	// Tombstones of thread roots don't include files, remove all parts other than the text
 	for _, part := range existing {
+		if part.PartID == msgconv.PollPartID || strings.HasPrefix(string(part.PartID), msgconv.PollVotePartPrefix) {
+			continue
+		}
 		if slices.ContainsFunc(converted.ModifiedParts, func(m *bridgev2.ConvertedEditPart) bool { return m.Part == part }) ||
 			slices.Contains(converted.DeletedParts, part) {
 			continue
