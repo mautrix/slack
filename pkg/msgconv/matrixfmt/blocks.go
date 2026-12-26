@@ -50,6 +50,9 @@ type Context struct {
 	// Tables is set when HTML tables may become native Slack table blocks (see ParseBlocks).
 	// When nil, every table is rendered as an aligned code block.
 	Tables *TableBudget
+	// HeadersAndDividers is set when headings and dividers may become native Slack elements
+	// (see ParseBlocks). When false, they're rendered as text.
+	HeadersAndDividers bool
 }
 
 func (ctx Context) WithTag(tag string) Context {
@@ -267,6 +270,9 @@ func (parser *HTMLParser) tagToElement(node *html.Node, ctx Context) ([]slack.Ri
 	case "br":
 		return []slack.RichTextSectionElement{slack.NewRichTextSectionTextElement("\n", ctx.StylePtr())}, nil
 	case "hr":
+		if ctx.HeadersAndDividers {
+			return nil, []slack.RichTextElement{slack.NewRichTextDivider()}
+		}
 		return nil, []slack.RichTextElement{slack.NewRichTextSection(slack.NewRichTextSectionTextElement("---", ctx.StylePtr()))}
 	case "table":
 		return nil, parser.tableToElements(node, ctx)
@@ -288,6 +294,10 @@ func (parser *HTMLParser) tagToElement(node *html.Node, ctx Context) ([]slack.Ri
 		}
 	case "h1", "h2", "h3", "h4", "h5", "h6":
 		length := int(node.Data[1] - '0')
+		if ctx.HeadersAndDividers {
+			sectionElems, elems := parser.nodeAndSiblingsToElement(node.FirstChild, ctx)
+			return nil, append([]slack.RichTextElement{slack.NewRichTextHeader(min(length, 3), sectionElems...)}, elems...)
+		}
 		prefix := strings.Repeat("#", length) + " "
 		ctx = ctx.StyleBold()
 		sectionElems, elems := parser.nodeAndSiblingsToElement(node.FirstChild, ctx)
@@ -517,14 +527,17 @@ func (parser *HTMLParser) Parse(ctx context.Context, htmlData string, mentions *
 // ParseBlocks converts Matrix HTML into Slack blocks. It works like Parse, but the first
 // top-level table that fits Slack's limits becomes a native table block, placed between
 // the rich text blocks of the content around it. Other tables are rendered as aligned
-// code blocks inside the rich text, like Parse does.
-func (parser *HTMLParser) ParseBlocks(ctx context.Context, htmlData string, mentions *event.Mentions, portal *bridgev2.Portal) []slack.Block {
+// code blocks inside the rich text, like Parse does. Headings and dividers become native
+// elements for real users, Slack doesn't accept them from bots.
+func (parser *HTMLParser) ParseBlocks(ctx context.Context, htmlData string, mentions *event.Mentions, portal *bridgev2.Portal, isRealUser bool) []slack.Block {
 	formatCtx := Context{
 		Ctx:      ctx,
 		TagStack: make(format.TagStack, 0, 4),
 		Portal:   portal,
 		Mentions: mentions,
 		Tables:   &TableBudget{},
+
+		HeadersAndDividers: isRealUser,
 	}
 	node, _ := html.Parse(strings.NewReader(htmlData))
 	return splitTableBlocks(parser.nodeToBlock(node, formatCtx))

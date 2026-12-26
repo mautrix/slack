@@ -54,13 +54,23 @@ type ConvertedSlackMessage struct {
 	FileUpload *slack.UploadFileParameters
 	FileShare  *slack.ShareFileParams
 
-	// FallbackSendReq is SendReq with the native tables rendered as code blocks. It is only
-	// set when SendReq has table blocks, to retry the message if Slack rejects them.
+	// FallbackSendReq is SendReq with the native tables, headings and dividers rendered as
+	// text. It is only set when SendReq has any of them, to retry the message if Slack rejects
+	// them.
 	FallbackSendReq slack.MsgOption
 }
 
 func isTableBlock(block slack.Block) bool {
 	return block.BlockType() == slack.MBTTable
+}
+
+func isHeaderOrDivider(elem slack.RichTextElement) bool {
+	return elem.RichTextElementType() == slack.RTEHeader || elem.RichTextElementType() == slack.RTEDivider
+}
+
+func needsFallback(block slack.Block) bool {
+	richText, ok := block.(*slack.RichTextBlock)
+	return isTableBlock(block) || (ok && slices.ContainsFunc(richText.Elements, isHeaderOrDivider))
 }
 
 func (mc *MessageConverter) ToSlack(
@@ -113,9 +123,9 @@ func (mc *MessageConverter) ToSlack(
 		var blocks []slack.Block
 		var fallbackBlock slack.Block
 		if content.Format == event.FormatHTML {
-			blocks = mc.MatrixHTMLParser.ParseBlocks(ctx, content.FormattedBody, content.Mentions, portal)
-			if slices.ContainsFunc(blocks, isTableBlock) {
-				// The same message with the tables as code blocks, in case Slack rejects the tables.
+			blocks = mc.MatrixHTMLParser.ParseBlocks(ctx, content.FormattedBody, content.Mentions, portal, isRealUser)
+			if slices.ContainsFunc(blocks, needsFallback) {
+				// The same message without native elements, in case Slack rejects them.
 				fallbackBlock = mc.MatrixHTMLParser.Parse(ctx, content.FormattedBody, content.Mentions, portal)
 			}
 		} else {
@@ -146,8 +156,10 @@ func (mc *MessageConverter) ToSlack(
 			}
 		}
 		converted := &ConvertedSlackMessage{SendReq: slack.MsgOptionCompose(append([]slack.MsgOption{slack.MsgOptionBlocks(blocks...)}, options...)...)}
-		if fallbackBlock != nil {
+		if slices.ContainsFunc(blocks, isTableBlock) {
 			converted.SendReq = slack.MsgOptionCompose(converted.SendReq, slack.MsgOptionText(content.Body, true))
+		}
+		if fallbackBlock != nil {
 			converted.FallbackSendReq = slack.MsgOptionCompose(append([]slack.MsgOption{slack.MsgOptionBlocks(fallbackBlock)}, options...)...)
 		}
 		return converted, nil
