@@ -378,6 +378,8 @@ func collectCanvasElementIDs(elements []slack.RichTextElement, into exmaps.Set[s
 			sectionElements = typedElement.Elements
 		case *slack.RichTextPreformatted:
 			sectionElements = typedElement.Elements
+		case *slack.RichTextHeader:
+			sectionElements = typedElement.Elements
 		case *slack.RichTextList:
 			collectCanvasElementIDs(typedElement.Elements, into)
 		}
