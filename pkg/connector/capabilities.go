@@ -18,6 +18,7 @@ package connector
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"sync"
 	"time"
@@ -72,7 +73,7 @@ func (s *SlackConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities 
 }
 
 func (s *SlackConnector) GetBridgeInfoVersion() (info, caps int) {
-	return 3, 7
+	return 3, 8
 }
 
 func supportedIfFFmpeg() event.CapabilitySupportLevel {
@@ -83,7 +84,7 @@ func supportedIfFFmpeg() event.CapabilitySupportLevel {
 }
 
 func capID() string {
-	base := "fi.mau.slack.capabilities.2026_11_09"
+	base := "fi.mau.slack.capabilities.2026_12_26"
 	if ffmpeg.Supported() {
 		return base + "+ffmpeg"
 	}
@@ -118,6 +119,8 @@ func initCaps() {
 			event.FmtListStart:          event.CapLevelFullySupported,
 			event.FmtListJumpValue:      event.CapLevelDropped,
 			event.FmtCustomEmoji:        event.CapLevelFullySupported,
+			event.FmtHorizontalLine:     event.CapLevelFullySupported,
+			event.FmtHeaders:            event.CapLevelFullySupported,
 		},
 		File: event.FileFeatureMap{
 			event.MsgImage: {
@@ -217,6 +220,13 @@ func (s *SlackClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 	caps := roomCaps
 	if portal.RoomType == database.RoomTypeDM || portal.RoomType == database.RoomTypeGroupDM {
 		caps = dmCaps
+	}
+	if !s.IsRealUser {
+		caps = ptr.Clone(caps)
+		caps.ID += "+bot"
+		caps.Formatting = maps.Clone(caps.Formatting)
+		caps.Formatting[event.FmtHorizontalLine] = event.CapLevelPartialSupport
+		caps.Formatting[event.FmtHeaders] = event.CapLevelPartialSupport
 	}
 	if meta.EditMaxAge != nil && *meta.EditMaxAge >= 0 {
 		caps = ptr.Clone(caps)

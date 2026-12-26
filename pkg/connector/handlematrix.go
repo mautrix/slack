@@ -108,7 +108,7 @@ func (s *SlackClient) sendToSlack(
 		log.Debug().Msg("Sending message to Slack")
 		_, timestamp, err := s.Client.PostMessageContext(ctx, channelID, conv.SendReq)
 		if err != nil && conv.FallbackSendReq != nil && isBlocksError(err) {
-			log.Warn().Err(err).Msg("Slack rejected the message with native tables, retrying with the tables as code blocks")
+			log.Warn().Err(err).Msg("Slack rejected the message with native tables, headings or dividers, retrying with them as text")
 			_, timestamp, err = s.Client.PostMessageContext(ctx, channelID, conv.FallbackSendReq)
 		}
 		return timestamp, err
