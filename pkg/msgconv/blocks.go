@@ -635,10 +635,22 @@ func (mc *MessageConverter) renderSlackRichTextElement(ctx context.Context, numE
 		return fmt.Sprintf("<pre><code%s>%s</code></pre>", class, children)
 	case *slack.RichTextQuote:
 		return mc.renderRichTextSectionElements(ctx, e.Elements, mentions, false)
+	case *slack.RichTextHeader:
+		level := e.Level
+		if level < 1 || level > 4 {
+			level = 2
+		}
+		children := mc.renderRichTextSectionElements(ctx, e.Elements, mentions, false)
+		return fmt.Sprintf("<h%[1]d>%[2]s</h%[1]d>", level, children)
+	case *slack.RichTextDivider:
+		return "<hr>"
 	case *slack.RichTextList:
 		panic("renderSlackRichTextElement should not be called with RichTextList")
 	default:
-		zerolog.Ctx(ctx).Debug().Type("element_type", e).Msg("Unsupported Slack rich text element")
+		zerolog.Ctx(ctx).Debug().
+			Type("element_type", e).
+			Str("element_type_name", string(e.RichTextElementType())).
+			Msg("Unsupported Slack rich text element")
 		return fmt.Sprintf("<i>Unsupported section %s in Slack text.</i>", html.EscapeString(string(e.RichTextElementType())))
 	}
 }
