@@ -51,8 +51,11 @@ func (s *SlackClient) GetBackfillMaxBatchCount(ctx context.Context, portal *brid
 	}
 }
 
+const maxEmptyBackfillPages = 10
+
 func (s *SlackClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
-	if s.Client == nil {
+	cli := s.Client
+	if cli == nil {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
 	_, channelID := slackid.ParsePortalID(params.Portal.ID)
@@ -75,8 +78,6 @@ func (s *SlackClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		slackParams.Oldest = slackParams.Latest
 		slackParams.Latest = ""
 	}
-	var chunk *slack.GetConversationHistoryResponse
-	var err error
 	var threadTS string
 	if params.ThreadRoot != "" {
 		var ok bool
@@ -84,48 +85,87 @@ func (s *SlackClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		if !ok {
 			return nil, fmt.Errorf("invalid thread root ID")
 		}
-		chunk, err = s.Client.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
-			GetConversationHistoryParameters: *slackParams,
-			Timestamp:                        threadTS,
-		})
-	} else {
-		chunk, err = s.Client.GetConversationHistoryContext(ctx, slackParams)
-		if chunk != nil {
-			// Main conversation history is returned in reverse chronological order,
-			// but threads are returned in chronological order.
-			// FetchMessages is defined to always return chronological order.
-			slices.Reverse(chunk.Messages)
-		}
 	}
-	if err != nil {
-		var slackErr slack.SlackErrorResponse
-		if errors.As(err, &slackErr) && slackErr.Err == "channel_not_found" {
-			return &bridgev2.FetchMessagesResponse{HasMore: false}, nil
-		}
-		return nil, err
+	maxPages := 1
+	if !params.Forward && threadTS == "" {
+		maxPages = maxEmptyBackfillPages
 	}
-	convertedMessages := make([]*bridgev2.BackfillMessage, 0, len(chunk.Messages))
+	var convertedMessages []*bridgev2.BackfillMessage
 	var maxMsgID string
-	for _, msg := range chunk.Messages {
-		if threadTS != "" && msg.Timestamp == threadTS {
-			continue
-		} else if threadTS == "" && msg.ThreadTimestamp != "" && msg.ThreadTimestamp != msg.Timestamp {
-			continue
-		} else if getMessageEventType(&msg.Msg) != bridgev2.RemoteEventMessage && msg.ReplyCount == 0 {
-			continue
-		} else if msg.SubType == slack.MsgSubTypeAssistantAppThread && !slices.Contains(msg.ReplyUsers, s.UserID) {
-			continue
+	var nextCursor string
+	var hasMore bool
+	for page := 0; page < maxPages; {
+		var chunk *slack.GetConversationHistoryResponse
+		var err error
+		if threadTS != "" {
+			chunk, err = cli.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
+				GetConversationHistoryParameters: *slackParams,
+				Timestamp:                        threadTS,
+			})
+		} else {
+			chunk, err = cli.GetConversationHistoryContext(ctx, slackParams)
+			if chunk != nil {
+				// Main conversation history is returned in reverse chronological order,
+				// but threads are returned in chronological order.
+				// FetchMessages is defined to always return chronological order.
+				slices.Reverse(chunk.Messages)
+			}
 		}
-		convertedMessages = append(convertedMessages, s.wrapBackfillMessage(ctx, params.Portal, &msg.Msg, threadTS != ""))
-		if maxMsgID < msg.Timestamp {
-			maxMsgID = msg.Timestamp
+		if err != nil {
+			var slackErr slack.SlackErrorResponse
+			if errors.As(err, &slackErr) {
+				if slackErr.Err == "channel_not_found" {
+					return &bridgev2.FetchMessagesResponse{HasMore: false}, nil
+				}
+				if slackErr.Err == "invalid_cursor" && page == 0 && slackParams.Cursor != "" {
+					slackParams.Cursor = ""
+					continue
+				}
+			}
+			if page > 0 && ctx.Err() == nil {
+				zerolog.Ctx(ctx).Debug().Err(err).Int("skipped_pages", page).Msg("Stopping empty-page backfill scan after error")
+				break
+			}
+			return nil, err
 		}
+		page++
+		convertedMessages = make([]*bridgev2.BackfillMessage, 0, len(chunk.Messages))
+		maxMsgID = ""
+		for _, msg := range chunk.Messages {
+			if threadTS != "" && msg.Timestamp == threadTS {
+				continue
+			} else if threadTS == "" && msg.ThreadTimestamp != "" && msg.ThreadTimestamp != msg.Timestamp {
+				continue
+			} else if getMessageEventType(&msg.Msg) != bridgev2.RemoteEventMessage && msg.ReplyCount == 0 {
+				continue
+			} else if msg.SubType == slack.MsgSubTypeAssistantAppThread && !slices.Contains(msg.ReplyUsers, s.UserID) {
+				continue
+			}
+			convertedMessages = append(convertedMessages, s.wrapBackfillMessage(ctx, params.Portal, &msg.Msg, threadTS != ""))
+			if maxMsgID < msg.Timestamp {
+				maxMsgID = msg.Timestamp
+			}
+		}
+		nextCursor = chunk.ResponseMetaData.NextCursor
+		hasMore = chunk.HasMore
+		if len(convertedMessages) > 0 || !hasMore {
+			break
+		}
+		if nextCursor == "" || nextCursor == slackParams.Cursor {
+			hasMore = false
+			nextCursor = ""
+			break
+		}
+		slackParams.Cursor = nextCursor
+	}
+	if !hasMore {
+		nextCursor = ""
 	}
 	lastRead := s.getLastReadCache(channelID)
 	resp := &bridgev2.FetchMessagesResponse{
 		Messages: convertedMessages,
-		Cursor:   networkid.PaginationCursor(chunk.ResponseMetadata.Cursor),
-		HasMore:  chunk.HasMore,
+		Cursor:   networkid.PaginationCursor(nextCursor),
+		HasMore:  hasMore,
 		Forward:  params.Forward,
 		MarkRead: lastRead != "" && maxMsgID != "" && lastRead >= maxMsgID,
 
