@@ -124,7 +124,7 @@ func (s *SlackClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 	lastRead := s.getLastReadCache(channelID)
 	resp := &bridgev2.FetchMessagesResponse{
 		Messages: convertedMessages,
-		Cursor:   networkid.PaginationCursor(chunk.ResponseMetadata.Cursor),
+		Cursor:   networkid.PaginationCursor(chunk.ResponseMetaData.NextCursor),
 		HasMore:  chunk.HasMore,
 		Forward:  params.Forward,
 		MarkRead: lastRead != "" && maxMsgID != "" && lastRead >= maxMsgID,
