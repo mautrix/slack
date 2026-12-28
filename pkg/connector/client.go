@@ -221,9 +221,10 @@ type SlackClient struct {
 }
 
 var (
-	_ bridgev2.NetworkAPI         = (*SlackClient)(nil)
-	_ msgconv.SlackClientProvider = (*SlackClient)(nil)
-	_ status.BridgeStateFiller    = (*SlackClient)(nil)
+	_ bridgev2.NetworkAPI                        = (*SlackClient)(nil)
+	_ bridgev2.MatrixSendErrorHandlingNetworkAPI = (*SlackClient)(nil)
+	_ msgconv.SlackClientProvider                = (*SlackClient)(nil)
+	_ status.BridgeStateFiller                   = (*SlackClient)(nil)
 )
 
 var dmConversationTypes = []string{"mpim", "im"}
@@ -776,7 +777,11 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
 		}, latestMessageID, ch, false))
 	}
 	for portalKey := range existingPortals {
+		if ctx.Err() != nil {
+			return
+		}
 		s.queueCatchUpResync(portalKey, latestMessageIDs)
+		s.repairArchivedPowerLevels(ctx, portalKey)
 	}
 }
 

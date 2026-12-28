@@ -34,9 +34,11 @@ import (
 	"github.com/slack-go/slack"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/mautrix-slack/pkg/slackid"
@@ -460,15 +462,18 @@ func (s *SlackClient) wrapChatInfo(ctx context.Context, info *slack.Channel, isN
 		}
 	}
 	var eventsDefault int
+	events := map[event.Type]int{
+		event.StateTopic: topicLevel,
+	}
 	if info.IsArchived && s.Main.br.Matrix.GetCapabilities().BatchSending {
 		eventsDefault = 100
-		topicLevel = 100
+		events[event.StateTopic] = 100
+		events[event.EventReaction] = 0
+		events[event.EventRedaction] = 0
 	}
 	members.PowerLevels = &bridgev2.PowerLevelOverrides{
 		EventsDefault: &eventsDefault,
-		Events: map[event.Type]int{
-			event.StateTopic: topicLevel,
-		},
+		Events:        events,
 	}
 	members.PowerLevels.SetExtraUser(
 		s.Main.br.Matrix.FormatGhostMXID(slackid.MakeUserID(s.TeamID, slackbotUserID)),
@@ -573,6 +578,116 @@ func (s *SlackClient) resyncChatInfo(ctx context.Context, portal *bridgev2.Porta
 		return
 	}
 	portal.UpdateInfo(ctx, info, s.UserLogin, nil, time.Time{})
+}
+
+func (s *SlackClient) archivedPowerLevelOverrides(pl *event.PowerLevelsEventContent) *bridgev2.PowerLevelOverrides {
+	if pl.EventsDefault != 100 {
+		return nil
+	}
+	slackbotMXID := s.Main.br.Matrix.FormatGhostMXID(slackid.MakeUserID(s.TeamID, slackbotUserID))
+	if pl.GetEventLevel(event.EventReaction) == 0 &&
+		pl.GetEventLevel(event.EventRedaction) == 0 &&
+		pl.GetUserLevel(slackbotMXID) >= pl.EventsDefault {
+		return nil
+	}
+	overrides := &bridgev2.PowerLevelOverrides{
+		Events: map[event.Type]int{
+			event.EventReaction:  0,
+			event.EventRedaction: 0,
+		},
+	}
+	overrides.SetExtraUser(slackbotMXID, pl.EventsDefault)
+	return overrides
+}
+
+func (s *SlackClient) archivedPowerLevelChange(ctx context.Context, portal *bridgev2.Portal) *bridgev2.ChatInfoChange {
+	if portal == nil || portal.MXID == "" || portal.RoomType == database.RoomTypeSpace {
+		return nil
+	}
+	member, err := s.Main.br.Matrix.GetMemberInfo(ctx, portal.MXID, s.UserLogin.UserMXID)
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Stringer("room_id", portal.MXID).Msg("Failed to get user membership for archived portal check")
+		return nil
+	} else if member == nil || member.Membership != event.MembershipJoin {
+		return nil
+	}
+	pl, err := s.Main.br.Matrix.GetPowerLevels(ctx, portal.MXID)
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Stringer("room_id", portal.MXID).Msg("Failed to get power levels for archived portal check")
+		return nil
+	}
+	overrides := s.archivedPowerLevelOverrides(pl)
+	if overrides == nil {
+		return nil
+	}
+	return &bridgev2.ChatInfoChange{
+		MemberChanges: &bridgev2.ChatMemberList{
+			OtherUserID: portal.OtherUserID,
+			PowerLevels: overrides,
+		},
+	}
+}
+
+type archivedPowerLevelRepairEvent struct {
+	simplevent.EventMeta
+	client *SlackClient
+}
+
+var _ bridgev2.RemoteChatInfoChange = (*archivedPowerLevelRepairEvent)(nil)
+
+func (evt *archivedPowerLevelRepairEvent) GetChatInfoChange(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfoChange, error) {
+	return evt.client.archivedPowerLevelChange(ctx, portal), nil
+}
+
+func (s *SlackClient) repairArchivedPowerLevels(ctx context.Context, portalKey networkid.PortalKey) {
+	if !s.Main.br.Matrix.GetCapabilities().BatchSending {
+		return
+	}
+	portal, err := s.Main.br.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Object("portal_key", portalKey).Msg("Failed to get portal for archived power level check")
+		return
+	}
+	if s.archivedPowerLevelChange(ctx, portal) == nil {
+		return
+	}
+	s.UserLogin.QueueRemoteEvent(&archivedPowerLevelRepairEvent{
+		EventMeta: simplevent.EventMeta{
+			Type:         bridgev2.RemoteEventChatInfoChange,
+			PortalKey:    portalKey,
+			OnlyExisting: true,
+		},
+		client: s,
+	})
+}
+
+func (s *SlackClient) HandleMatrixSendError(ctx context.Context, sendErr *bridgev2.MatrixSendError) bool {
+	if !errors.Is(sendErr.Err, mautrix.MForbidden) ||
+		(sendErr.EventType != event.EventReaction && sendErr.EventType != event.EventRedaction) {
+		return false
+	}
+	pl, err := s.Main.br.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get power levels after M_FORBIDDEN")
+		return false
+	}
+	sender := sendErr.Intent.GetMXID()
+	if pl.EventsDefault != 100 || pl.GetUserLevel(sender) >= pl.GetEventLevel(sendErr.EventType) {
+		return false
+	}
+	sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
+		Members: &bridgev2.ChatMemberList{
+			OtherUserID: sendErr.Portal.OtherUserID,
+			PowerLevels: &bridgev2.PowerLevelOverrides{
+				Events: map[event.Type]int{
+					event.EventReaction:  0,
+					event.EventRedaction: 0,
+				},
+			},
+		},
+	}, s.UserLogin, nil, time.Time{})
+	pl, err = s.Main.br.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	return err == nil && pl.GetUserLevel(sender) >= pl.GetEventLevel(sendErr.EventType)
 }
 
 func (s *SlackClient) getTeamInfo() *bridgev2.ChatInfo {
