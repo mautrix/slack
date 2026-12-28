@@ -467,7 +467,9 @@ func (s *SlackClient) wrapChatInfo(ctx context.Context, info *slack.Channel, isN
 	members.PowerLevels = &bridgev2.PowerLevelOverrides{
 		EventsDefault: &eventsDefault,
 		Events: map[event.Type]int{
-			event.StateTopic: topicLevel,
+			event.StateTopic:     topicLevel,
+			event.EventReaction:  0,
+			event.EventRedaction: 0,
 		},
 	}
 	members.PowerLevels.SetExtraUser(
