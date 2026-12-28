@@ -462,17 +462,18 @@ func (s *SlackClient) wrapChatInfo(ctx context.Context, info *slack.Channel, isN
 		}
 	}
 	var eventsDefault int
+	events := map[event.Type]int{
+		event.StateTopic: topicLevel,
+	}
 	if info.IsArchived && s.Main.br.Matrix.GetCapabilities().BatchSending {
 		eventsDefault = 100
-		topicLevel = 100
+		events[event.StateTopic] = 100
+		events[event.EventReaction] = 0
+		events[event.EventRedaction] = 0
 	}
 	members.PowerLevels = &bridgev2.PowerLevelOverrides{
 		EventsDefault: &eventsDefault,
-		Events: map[event.Type]int{
-			event.StateTopic:     topicLevel,
-			event.EventReaction:  0,
-			event.EventRedaction: 0,
-		},
+		Events:        events,
 	}
 	members.PowerLevels.SetExtraUser(
 		s.Main.br.Matrix.FormatGhostMXID(slackid.MakeUserID(s.TeamID, slackbotUserID)),
@@ -671,7 +672,7 @@ func (s *SlackClient) HandleMatrixSendError(ctx context.Context, sendErr *bridge
 		return false
 	}
 	sender := sendErr.Intent.GetMXID()
-	if pl.GetUserLevel(sender) >= pl.GetEventLevel(sendErr.EventType) {
+	if pl.EventsDefault != 100 || pl.GetUserLevel(sender) >= pl.GetEventLevel(sendErr.EventType) {
 		return false
 	}
 	sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
