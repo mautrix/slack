@@ -34,6 +34,7 @@ import (
 	"github.com/slack-go/slack"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -575,6 +576,34 @@ func (s *SlackClient) resyncChatInfo(ctx context.Context, portal *bridgev2.Porta
 		return
 	}
 	portal.UpdateInfo(ctx, info, s.UserLogin, nil, time.Time{})
+}
+
+func (s *SlackClient) HandleMatrixSendError(ctx context.Context, sendErr *bridgev2.MatrixSendError) bool {
+	if !errors.Is(sendErr.Err, mautrix.MForbidden) || sendErr.EventType != event.EventReaction {
+		return false
+	}
+	pl, err := s.Main.br.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get power levels after M_FORBIDDEN")
+		return false
+	}
+	sender := sendErr.Intent.GetMXID()
+	if pl.GetUserLevel(sender) >= pl.GetEventLevel(event.EventReaction) {
+		return false
+	}
+	sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
+		Members: &bridgev2.ChatMemberList{
+			OtherUserID: sendErr.Portal.OtherUserID,
+			PowerLevels: &bridgev2.PowerLevelOverrides{
+				Events: map[event.Type]int{
+					event.EventReaction:  0,
+					event.EventRedaction: 0,
+				},
+			},
+		},
+	}, s.UserLogin, nil, time.Time{})
+	pl, err = s.Main.br.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	return err == nil && pl.GetUserLevel(sender) >= pl.GetEventLevel(event.EventReaction)
 }
 
 func (s *SlackClient) getTeamInfo() *bridgev2.ChatInfo {

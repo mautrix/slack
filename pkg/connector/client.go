@@ -221,9 +221,10 @@ type SlackClient struct {
 }
 
 var (
-	_ bridgev2.NetworkAPI         = (*SlackClient)(nil)
-	_ msgconv.SlackClientProvider = (*SlackClient)(nil)
-	_ status.BridgeStateFiller    = (*SlackClient)(nil)
+	_ bridgev2.NetworkAPI                        = (*SlackClient)(nil)
+	_ bridgev2.MatrixSendErrorHandlingNetworkAPI = (*SlackClient)(nil)
+	_ msgconv.SlackClientProvider                = (*SlackClient)(nil)
+	_ status.BridgeStateFiller                   = (*SlackClient)(nil)
 )
 
 var dmConversationTypes = []string{"mpim", "im"}
