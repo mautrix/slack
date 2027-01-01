@@ -111,10 +111,12 @@ func (mc *MessageConverter) renderSlackTableCell(ctx context.Context, cell slack
 	case nil:
 		return ""
 	default:
-		zerolog.Ctx(ctx).Debug().
-			Type("cell_type", c).
-			Str("cell_type_name", string(cell.TableCellType())).
-			Msg("Unsupported Slack table cell")
+		withUnknownBlockShape(
+			zerolog.Ctx(ctx).Debug().
+				Type("cell_type", c).
+				Str("cell_type_name", string(cell.TableCellType())),
+			c,
+		).Msg("Unsupported Slack table cell")
 		return fmt.Sprintf("<i>Unsupported table cell %s in Slack text.</i>", html.EscapeString(string(cell.TableCellType())))
 	}
 }

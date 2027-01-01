@@ -27,6 +27,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/slack-go/slack"
 	"go.mau.fi/util/retryafter"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -243,7 +244,7 @@ func (s *SlackConnector) reuploadEmoji(ctx context.Context, intent bridgev2.Matr
 			return s.br.Matrix.GenerateContentURI(ctx, mediaID)
 		}
 		zerolog.Ctx(ctx).Warn().
-			Str("url", url).
+			Str("url_shape", shape.URL(url)).
 			Msg("Unsupported custom emoji URL for direct media, falling back to upload")
 	}
 	data, err := s.downloadPlainFile(ctx, url, "emoji")
