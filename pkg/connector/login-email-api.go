@@ -32,7 +32,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/slack-go/slack"
+	"go.mau.fi/util/shape"
 )
 
 const (
@@ -319,6 +321,9 @@ func (s *slackLoginAPIClient) LoginWorkspace(ctx context.Context, workspace slac
 		return "", "", errors.New("slack client boot response did not contain an auth token")
 	}
 	if cookieToken == "" {
+		zerolog.Ctx(ctx).Warn().
+			Strs("cookie_names", s.cookieNames()).
+			Msg("Slack magic login did not set a cookie token")
 		return "", "", errors.New("slack magic login did not set a cookie token")
 	}
 	return token, cookieToken, nil
@@ -440,11 +445,20 @@ func (s *slackLoginAPIClient) fetchAuthToken(
 		} `json:"teams"`
 	}
 	if err = json.Unmarshal(responseBody, &response); err != nil {
+		zerolog.Ctx(ctx).Warn().
+			Str("api_method", "auth").
+			Strs("response_shape", shape.JSON(responseBody, 1)).
+			Msg("Failed to decode Slack client credentials")
 		return "", responseURL, fmt.Errorf("failed to decode Slack client credentials: %w", err)
 	}
 	if team, ok := response.Teams[workspace.ID]; ok && team.Token != "" {
 		return team.Token, responseURL, nil
 	}
+	zerolog.Ctx(ctx).Warn().
+		Str("api_method", "auth").
+		Int("team_count", len(response.Teams)).
+		Strs("response_shape", shape.JSON(responseBody, 1)).
+		Msg("Slack client credentials did not contain an auth token for workspace")
 	return "", responseURL, errors.New("slack client credentials did not contain an auth token for the selected workspace")
 }
 
@@ -466,6 +480,10 @@ func (s *slackLoginAPIClient) exchangeMagicLoginCode(
 	}
 	var response slackMagicLoginResponse
 	if err = json.Unmarshal(responseBody, &response); err != nil {
+		zerolog.Ctx(ctx).Warn().
+			Str("api_method", "auth.loginMagicBulk").
+			Strs("response_shape", shape.JSON(responseBody, 1)).
+			Msg("Failed to decode Slack magic login response")
 		return nil, nil, responseURL, fmt.Errorf("failed to decode Slack magic login response: %w", err)
 	}
 	if !response.OK {
@@ -475,6 +493,10 @@ func (s *slackLoginAPIClient) exchangeMagicLoginCode(
 		}
 	}
 	if len(response.TokenResults) == 0 {
+		zerolog.Ctx(ctx).Warn().
+			Str("api_method", "auth.loginMagicBulk").
+			Strs("response_shape", shape.JSON(responseBody, 1)).
+			Msg("Slack magic login returned no token results")
 		return nil, nil, responseURL, errors.New("slack magic login returned no token results")
 	}
 	return &response, responseBody, responseURL, nil
@@ -542,6 +564,10 @@ func (s *slackLoginAPIClient) getSlackLoginURL(ctx context.Context, loginURL str
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		zerolog.Ctx(ctx).Debug().
+			Int("http_status", resp.StatusCode).
+			Strs("response_headers", shape.Keys(resp.Header)).
+			Msg("Slack login URL returned unexpected HTTP status")
 		return nil, resp.Request.URL, &slackLoginAPIError{Method: "magic login", HTTPStatus: resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, slackLoginMaxResponseSize+1))
@@ -572,6 +598,19 @@ func (s *slackLoginAPIClient) findCookieToken(requestURL *url.URL) string {
 		}
 	}
 	return ""
+}
+
+func (s *slackLoginAPIClient) cookieNames() []string {
+	if s.client.Jar == nil {
+		return nil
+	}
+	names := make(map[string]struct{})
+	for _, candidate := range []*url.URL{s.apiBaseURL, s.appBaseURL} {
+		for _, cookie := range s.client.Jar.Cookies(candidate) {
+			names[cookie.Name] = struct{}{}
+		}
+	}
+	return shape.Keys(names)
 }
 
 func (s *slackLoginAPIClient) postAPI(ctx context.Context, method, reason string, values map[string]string, output any) error {
@@ -615,6 +654,11 @@ func (s *slackLoginAPIClient) postAPI(ctx context.Context, method, reason string
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusTooManyRequests {
+		zerolog.Ctx(ctx).Debug().
+			Str("api_method", method).
+			Int("http_status", resp.StatusCode).
+			Strs("response_headers", shape.Keys(resp.Header)).
+			Msg("Slack login API returned unexpected HTTP status")
 		return &slackLoginAPIError{Method: method, HTTPStatus: resp.StatusCode}
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, slackLoginMaxResponseSize+1))
@@ -629,6 +673,13 @@ func (s *slackLoginAPIClient) postAPI(ctx context.Context, method, reason string
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return &slackLoginAPIError{Method: method, Code: "ratelimited", HTTPStatus: resp.StatusCode}
 		}
+		zerolog.Ctx(ctx).Warn().
+			Err(err).
+			Str("api_method", method).
+			Int("http_status", resp.StatusCode).
+			Strs("response_headers", shape.Keys(resp.Header)).
+			Strs("response_shape", shape.JSON(responseBody, 5)).
+			Msg("Failed to decode Slack login API response status")
 		return fmt.Errorf("failed to inspect Slack %s response status: %w", method, err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -638,6 +689,12 @@ func (s *slackLoginAPIClient) postAPI(ctx context.Context, method, reason string
 		return &slackLoginAPIError{Method: method, Code: response.Error, HTTPStatus: resp.StatusCode}
 	}
 	if err = json.Unmarshal(responseBody, output); err != nil {
+		zerolog.Ctx(ctx).Warn().
+			Err(err).
+			Str("api_method", method).
+			Int("http_status", resp.StatusCode).
+			Strs("response_shape", shape.JSON(responseBody, 5)).
+			Msg("Failed to decode Slack login API response")
 		return fmt.Errorf("failed to decode Slack %s response: %w", method, err)
 	}
 	if !response.OK {

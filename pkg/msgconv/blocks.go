@@ -34,6 +34,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/slack-go/slack"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
@@ -44,6 +45,29 @@ import (
 	"go.mau.fi/mautrix-slack/pkg/msgconv/mrkdwn"
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
+
+func withUnknownBlockShape(evt *zerolog.Event, v any) *zerolog.Event {
+	if !evt.Enabled() {
+		return evt
+	}
+	var raw []byte
+	switch u := v.(type) {
+	case *slack.UnknownBlock:
+		raw, _ = u.MarshalJSON()
+	case *slack.RichTextUnknown:
+		raw = []byte(u.Raw)
+	case *slack.RichTextSectionUnknownElement:
+		raw = []byte(u.Raw)
+	case *slack.TableUnknownCell:
+		raw = []byte(u.Raw)
+	default:
+		return evt
+	}
+	if s := shape.JSON(raw, 4); len(s) > 0 {
+		return evt.Strs("raw_shape", s)
+	}
+	return evt
+}
 
 func (mc *MessageConverter) downloadExternalImage(ctx context.Context, addr string) ([]byte, error) {
 	wrappedURL := &url.URL{
@@ -397,10 +421,12 @@ func (mc *MessageConverter) renderRichTextSectionElements(
 			_, _ = fmt.Fprintf(&htmlText, `<a href="%s">%s</a>`, html.EscapeString(e.URL), textToHTML(linkText))
 			closingTags(&htmlText, e.Style)
 		default:
-			zerolog.Ctx(ctx).Debug().
-				Type("section_type", e).
-				Str("section_type_name", string(e.RichTextSectionElementType())).
-				Msg("Unsupported Slack rich text section")
+			withUnknownBlockShape(
+				zerolog.Ctx(ctx).Debug().
+					Type("section_type", e).
+					Str("section_type_name", string(e.RichTextSectionElementType())),
+				e,
+			).Msg("Unsupported Slack rich text section")
 		}
 	}
 	return htmlText.String()
@@ -461,10 +487,12 @@ func (mc *MessageConverter) renderSlackBlock(ctx context.Context, block slack.Bl
 	case *slack.ActionBlock:
 		return mc.renderSlackActionBlock(ctx, b, mentions)
 	default:
-		zerolog.Ctx(ctx).Debug().
-			Type("block_type", b).
-			Str("block_type_name", string(b.BlockType())).
-			Msg("Unsupported Slack block")
+		withUnknownBlockShape(
+			zerolog.Ctx(ctx).Debug().
+				Type("block_type", b).
+				Str("block_type_name", string(b.BlockType())),
+			b,
+		).Msg("Unsupported Slack block")
 		return "<i>Slack message contains unsupported elements.</i>", true
 	}
 }
@@ -638,7 +666,12 @@ func (mc *MessageConverter) renderSlackRichTextElement(ctx context.Context, numE
 	case *slack.RichTextList:
 		panic("renderSlackRichTextElement should not be called with RichTextList")
 	default:
-		zerolog.Ctx(ctx).Debug().Type("element_type", e).Msg("Unsupported Slack rich text element")
+		withUnknownBlockShape(
+			zerolog.Ctx(ctx).Debug().
+				Type("element_type", e).
+				Str("element_type_name", string(e.RichTextElementType())),
+			e,
+		).Msg("Unsupported Slack rich text element")
 		return fmt.Sprintf("<i>Unsupported section %s in Slack text.</i>", html.EscapeString(string(e.RichTextElementType())))
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/slack-go/slack/socketmode"
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -90,11 +91,16 @@ func (s *SlackClient) HandleSlackEvent(ctx context.Context, rawEvt any) {
 	case *slack.IncomingEventError:
 		log.Warn().Err(evt.ErrorObj).Msg("Incoming event error")
 	case *slack.UnmarshallingErrorEvent:
-		logEvt := log.Debug().Err(evt.ErrorObj)
-		if log.GetLevel() == zerolog.TraceLevel || strings.Contains(evt.ErrorObj.Error(), `Received unmapped event "error"`) {
-			logEvt = logEvt.RawJSON("raw_data", evt.Raw)
+		if logEvt := log.Debug(); logEvt.Enabled() {
+			logEvt = logEvt.Err(evt.ErrorObj)
+			if rawShape := shape.JSON(evt.Raw, 4); len(rawShape) > 0 {
+				logEvt = logEvt.Strs("raw_shape", rawShape)
+			}
+			if log.GetLevel() == zerolog.TraceLevel || (evt.ErrorObj != nil && strings.Contains(evt.ErrorObj.Error(), `Received unmapped event "error"`)) {
+				logEvt = logEvt.RawJSON("raw_data", evt.Raw)
+			}
+			logEvt.Msg("Unmarshalling error")
 		}
-		logEvt.Msg("Unmarshalling error")
 	case *slack.RTMErrorEvent:
 		log.Error().
 			Str(zerolog.ErrorFieldName, evt.Error.Msg).
@@ -193,6 +199,23 @@ func (s *SlackClient) HandleSocketModeEvent(ctx context.Context, evt socketmode.
 		}
 		if eaEvt.Type == slackevents.CallbackEvent {
 			s.HandleSlackEvent(ctx, eaEvt.InnerEvent.Data)
+		} else if logEvt := s.UserLogin.Log.Debug(); logEvt.Enabled() {
+			logEvt = logEvt.Str("events_api_type", eaEvt.Type)
+			if evt.Request != nil {
+				if rawShape := shape.JSON(evt.Request.Payload, 4); len(rawShape) > 0 {
+					logEvt = logEvt.Strs("raw_shape", rawShape)
+				}
+			}
+			logEvt.Msg("Unhandled Events API event type in socket mode")
+		}
+	case socketmode.EventTypeErrorBadMessage:
+		if badMsg, ok := evt.Data.(*socketmode.ErrorBadMessage); ok {
+			if logEvt := s.UserLogin.Log.Debug(); logEvt.Enabled() {
+				if rawShape := shape.JSON(badMsg.Message, 4); len(rawShape) > 0 {
+					logEvt = logEvt.Strs("raw_shape", rawShape)
+				}
+				logEvt.Msg("Failed to parse socket mode message")
+			}
 		}
 	case socketmode.EventTypeInteractive:
 		//callback, ok := evt.Data.(slack.InteractionCallback)
