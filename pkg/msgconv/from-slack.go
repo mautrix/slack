@@ -82,9 +82,11 @@ func (mc *MessageConverter) ToMatrix(
 		if !isImageAttachment(&att) {
 			continue
 		}
-		part, err := mc.renderImageBlock(ctx, portal, intent, att.Blocks.BlockSet[0].(*slack.ImageBlock).ImageURL)
+		imageBlock := att.Blocks.BlockSet[0].(*slack.ImageBlock)
+		part, err := mc.renderImageBlock(ctx, portal, intent, imageBlock.ImageURL)
 		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to render image block")
+			logImageDownloadError(zerolog.Ctx(ctx).Err(err), "attachment", imageBlock.ImageURL, imageBlock.SlackFile != nil).
+				Msg("Failed to render image block")
 		} else {
 			part.ID = slackid.MakePartID(slackid.PartTypeAttachment, len(msg.Files)+i, att.IDString())
 			output.Parts = append(output.Parts, part)
@@ -288,7 +290,8 @@ func (mc *MessageConverter) imageBlocksToMatrix(
 		imageBlock := blocks.BlockSet[i].(*slack.ImageBlock)
 		part, err := mc.renderImageBlock(ctx, portal, intent, imageBlock.ImageURL)
 		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to render image block")
+			logImageDownloadError(zerolog.Ctx(ctx).Err(err), "block", imageBlock.ImageURL, imageBlock.SlackFile != nil).
+				Msg("Failed to render image block")
 			part = makeErrorMessage(partID, "Failed to bridge image")
 		} else {
 			part.ID = partID

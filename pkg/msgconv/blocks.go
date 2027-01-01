@@ -45,6 +45,30 @@ import (
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
+func logImageDownloadError(evt *zerolog.Event, source, rawURL string, hasSlackFile bool) *zerolog.Event {
+	evt = evt.Str("image_source", source)
+	if hasSlackFile {
+		evt = evt.Bool("has_slack_file", true)
+	}
+	if rawURL == "" {
+		return evt.Bool("image_url_empty", true)
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return evt.Str("image_url_parse_error", err.Error())
+	}
+	if parsed.Scheme != "" {
+		evt = evt.Str("image_scheme", parsed.Scheme)
+	}
+	if parsed.Host != "" {
+		evt = evt.Str("image_host", parsed.Host)
+	}
+	if ext := strings.ToLower(path.Ext(parsed.Path)); ext != "" {
+		evt = evt.Str("image_ext", ext)
+	}
+	return evt
+}
+
 func (mc *MessageConverter) downloadExternalImage(ctx context.Context, addr string) ([]byte, error) {
 	wrappedURL := &url.URL{
 		Scheme: "https",
@@ -56,17 +80,23 @@ func (mc *MessageConverter) downloadExternalImage(ctx context.Context, addr stri
 			"url": {addr},
 		}).Encode(),
 	}
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, wrappedURL.String(), nil); err != nil {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wrappedURL.String(), nil)
+	if err != nil {
 		return nil, fmt.Errorf("failed to prepare request: %w", err)
-	} else if resp, err := mc.HTTP.Do(req); err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
-	} else if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code %d", resp.StatusCode)
-	} else if bytes, err := io.ReadAll(resp.Body); err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	} else {
-		return bytes, nil
 	}
+	resp, err := mc.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status code %d", resp.StatusCode)
+	}
+	bytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+	return bytes, nil
 }
 
 func (mc *MessageConverter) renderImageBlock(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, imageURL string) (*bridgev2.ConvertedMessagePart, error) {
@@ -120,7 +150,8 @@ func (mc *MessageConverter) attachmentToURLPreview(ctx context.Context, portal *
 	if imageURL != "" {
 		bytes, err := mc.downloadExternalImage(ctx, imageURL)
 		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to download link preview image")
+			logImageDownloadError(zerolog.Ctx(ctx).Err(err), "link_preview", imageURL, false).
+				Msg("Failed to download link preview image")
 		} else {
 			imageMime = http.DetectContentType(bytes)
 			mxc, file, err = intent.UploadMedia(ctx, portal.MXID, bytes, path.Base(imageURL), imageMime)
