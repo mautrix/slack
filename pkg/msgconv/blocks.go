@@ -19,6 +19,7 @@ package msgconv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -55,7 +56,11 @@ func logImageDownloadError(evt *zerolog.Event, source, rawURL string, hasSlackFi
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return evt.Str("image_url_parse_error", err.Error())
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			return evt.Str("image_url_parse_error", ue.Err.Error())
+		}
+		return evt.Bool("image_url_parse_failed", true)
 	}
 	if parsed.Scheme != "" {
 		evt = evt.Str("image_scheme", parsed.Scheme)
