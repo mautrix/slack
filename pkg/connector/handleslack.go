@@ -211,6 +211,7 @@ func (s *SlackClient) HandleSocketModeEvent(ctx context.Context, evt socketmode.
 	case socketmode.EventTypeErrorBadMessage:
 		if badMsg, ok := evt.Data.(*socketmode.ErrorBadMessage); ok {
 			if logEvt := s.UserLogin.Log.Debug(); logEvt.Enabled() {
+				logEvt = logEvt.Err(badMsg.Cause)
 				if rawShape := shape.JSON(badMsg.Message, 4); len(rawShape) > 0 {
 					logEvt = logEvt.Strs("raw_shape", rawShape)
 				}
