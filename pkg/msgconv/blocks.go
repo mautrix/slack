@@ -18,7 +18,9 @@
 package msgconv
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -45,7 +47,36 @@ import (
 	"go.mau.fi/mautrix-slack/pkg/slackid"
 )
 
+func (mc *MessageConverter) downloadSlackFileImage(ctx context.Context, addr string) ([]byte, error) {
+	source, _ := ctx.Value(contextKeySource).(*bridgev2.UserLogin)
+	if source == nil {
+		return nil, errors.New("missing login for Slack file download")
+	}
+	provider, _ := source.Client.(SlackClientProvider)
+	if provider == nil {
+		return nil, errors.New("missing Slack client for file download")
+	}
+	ctx, cancel := context.WithTimeout(ctx, cmp.Or(mc.HTTP.Timeout, 60*time.Second))
+	defer cancel()
+	resp, err := OpenSlackFile(ctx, provider.GetClient(), addr)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+	return data, nil
+}
+
 func (mc *MessageConverter) downloadExternalImage(ctx context.Context, addr string) ([]byte, error) {
+	if addr == "" {
+		return nil, errors.New("empty image URL")
+	}
+	if parsed, err := url.Parse(addr); err == nil && parsed.Scheme == "https" && parsed.Host == "files.slack.com" {
+		return mc.downloadSlackFileImage(ctx, addr)
+	}
 	wrappedURL := &url.URL{
 		Scheme: "https",
 		Host:   "slack-imgs.com",
@@ -56,17 +87,23 @@ func (mc *MessageConverter) downloadExternalImage(ctx context.Context, addr stri
 			"url": {addr},
 		}).Encode(),
 	}
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, wrappedURL.String(), nil); err != nil {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wrappedURL.String(), nil)
+	if err != nil {
 		return nil, fmt.Errorf("failed to prepare request: %w", err)
-	} else if resp, err := mc.HTTP.Do(req); err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
-	} else if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code %d", resp.StatusCode)
-	} else if bytes, err := io.ReadAll(resp.Body); err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	} else {
-		return bytes, nil
 	}
+	resp, err := mc.HTTP.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status code %d", resp.StatusCode)
+	}
+	bytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+	return bytes, nil
 }
 
 func (mc *MessageConverter) renderImageBlock(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, imageURL string) (*bridgev2.ConvertedMessagePart, error) {
