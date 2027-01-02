@@ -29,6 +29,9 @@ func (s *SlackClient) makePortalKey(ch *slack.Channel) networkid.PortalKey {
 }
 
 func (s *SlackClient) makeEventSender(userID string) bridgev2.EventSender {
+	if userID == "" {
+		return bridgev2.EventSender{}
+	}
 	return bridgev2.EventSender{
 		IsFromMe:    userID == s.UserID,
 		SenderLogin: slackid.MakeUserLoginID(s.TeamID, userID),
