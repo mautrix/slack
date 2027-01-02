@@ -490,7 +490,17 @@ func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridg
 		url = file.URLPrivate
 	}
 	if url == "" && file.PermalinkPublic == "" {
-		log.Warn().Msg("No usable URL found in file object")
+		log.Warn().
+			Str("file_mode", file.Mode).
+			Str("file_type", file.Filetype).
+			Str("file_mimetype", file.Mimetype).
+			Str("file_access", file.FileAccess).
+			Str("file_subtype", file.SubType).
+			Bool("is_external", file.IsExternal).
+			Str("external_type", file.ExternalType).
+			Bool("has_permalink", file.Permalink != "").
+			Int("file_size", file.Size).
+			Msg("No usable URL found in file object")
 		return makeErrorMessage(partID, "File URL not found")
 	} else if file.IsExternal {
 		return makeErrorMessage(partID, "Unsupported external file")
