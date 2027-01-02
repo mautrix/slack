@@ -66,16 +66,23 @@ func (mc *MessageConverter) ToMatrix(
 		teamID, channelID := slackid.ParsePortalID(portal.ID)
 		output.ThreadRoot = ptr.Ptr(slackid.MakeMessageID(teamID, channelID, msg.ThreadTimestamp))
 	}
-	textPart := mc.makeTextPart(ctx, msg, portal, intent, client)
+	resolvedMsg, fileNotices, fileErrs := resolveMessageFiles(ctx, client, msg, nil)
+	textPart := mc.makeTextPart(ctx, resolvedMsg, portal, intent, client)
 	if textPart != nil {
 		output.Parts = append(output.Parts, textPart)
 	}
-	for i, file := range msg.Files {
-		// mode=tombstone seems to mean the file was deleted
-		if file.Mode == "tombstone" || isCanvas(&file) {
+	for i, file := range resolvedMsg.Files {
+		if isDeletedFile(&file) || isCanvas(&file) {
 			continue
 		}
 		partID := slackid.MakePartID(slackid.PartTypeFile, i, file.ID)
+		if fileErrs[i] != nil {
+			output.Parts = append(output.Parts, makeErrorMessage(partID, "Failed to fetch Slack Connect file"))
+			continue
+		} else if fileNotices[i] != "" {
+			output.Parts = append(output.Parts, makeErrorMessage(partID, fileNotices[i]))
+			continue
+		}
 		output.Parts = append(output.Parts, mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file))
 	}
 	for i, att := range msg.Attachments {
@@ -134,11 +141,16 @@ func (mc *MessageConverter) EditToMatrix(
 		editTargetPart = existing[textPartIdx]
 	}
 	meta := editTargetPart.Metadata.(*slackid.MessageMetadata)
-	if msg.Edited != nil && meta.LastEditTS >= msg.Edited.Timestamp {
-		return nil, fmt.Errorf(
-			"%w: last bridged edit is same as or newer than this one (%s >= %s)",
-			bridgev2.ErrIgnoringRemoteEvent, meta.LastEditTS, msg.Edited.Timestamp,
-		)
+	fileDeleteOnly := false
+	if msg.SubType != "tombstone" && msg.Edited != nil && meta.LastEditTS >= msg.Edited.Timestamp {
+		if meta.LastEditTS == msg.Edited.Timestamp && origMsg != nil && sameEdited(msg.Edited, origMsg.Edited) {
+			fileDeleteOnly = true
+		} else {
+			return nil, fmt.Errorf(
+				"%w: last bridged edit is same as or newer than this one (%s >= %s)",
+				bridgev2.ErrIgnoringRemoteEvent, meta.LastEditTS, msg.Edited.Timestamp,
+			)
+		}
 	}
 	ctx = context.WithValue(ctx, contextKeyPortal, portal)
 	ctx = context.WithValue(ctx, contextKeySource, source)
@@ -148,6 +160,9 @@ func (mc *MessageConverter) EditToMatrix(
 	blockPartIDs := imageBlockPartIDs(msg.Blocks)
 	for _, part := range existing {
 		existingMap[part.PartID] = part
+		if fileDeleteOnly {
+			continue
+		}
 		partType, _, innerPartID, ok := slackid.ParsePartID(part.PartID)
 		if ok && partType == slackid.PartTypeBlock {
 			if !slices.Contains(blockPartIDs, part.PartID) {
@@ -162,36 +177,73 @@ func (mc *MessageConverter) EditToMatrix(
 			}
 		}
 	}
-	modifiedPart := mc.makeTextPart(ctx, msg, portal, intent, client)
+	checkExistingConnectFiles := (origMsg == nil && msg.Edited == nil) || (origMsg != nil && msg.Text == origMsg.Text && sameEdited(msg.Edited, origMsg.Edited))
+	mergeIntoTextPart := editTargetPart.PartID == "" && (meta.CaptionMerged || editTargetPart.HasFakeMXID())
+	resolvedMsg, fileNotices, fileErrs := resolveMessageFiles(ctx, client, msg, func(i int, file *slack.File) bool {
+		if file.FileAccess != "check_file_info" {
+			return true
+		}
+		_, ok := existingMap[slackid.MakePartID(slackid.PartTypeFile, i, file.ID)]
+		if ok {
+			return checkExistingConnectFiles || editTargetPart.PartID != ""
+		}
+		return mergeIntoTextPart || (!fileDeleteOnly && editTargetPart.PartID == "")
+	})
+	hasImageAttachment := slices.ContainsFunc(resolvedMsg.Attachments, func(att slack.Attachment) bool {
+		return isImageAttachment(&att)
+	})
+	modifiedPart := mc.makeTextPart(ctx, resolvedMsg, portal, intent, client)
+	liveNonCanvasFiles := 0
+	for _, file := range resolvedMsg.Files {
+		if !isDeletedFile(&file) && !isCanvas(&file) {
+			liveNonCanvasFiles++
+		}
+	}
+	shouldMergeIntoTextPart := editTargetPart.PartID == "" && (meta.CaptionMerged || (editTargetPart.HasFakeMXID() && liveNonCanvasFiles == 1))
 	var addedParts []*bridgev2.ConvertedMessagePart
 	captionMerged := false
-	for i, file := range msg.Files {
+	mergedFileIntoTarget := false
+	for i, file := range resolvedMsg.Files {
 		if isCanvas(&file) {
 			continue
 		}
 		partID := slackid.MakePartID(slackid.PartTypeFile, i, file.ID)
 		existingPart, ok := existingMap[partID]
-		if file.Mode == "tombstone" {
+		if isDeletedFile(&file) {
 			if ok {
 				output.DeletedParts = append(output.DeletedParts, existingPart)
 			}
-		} else {
-			// For edits where there's either only one media part, or there was no text part,
-			// we'll need to fetch the first media part to merge it in
-			if !captionMerged && modifiedPart != nil && (len(msg.Files) == 1 || editTargetPart.PartID != "") {
-				if editTargetPart.PartID != "" {
-					if !ok {
-						continue
-					}
-					editTargetPart = existingPart
+			continue
+		}
+		if !mergedFileIntoTarget && (shouldMergeIntoTextPart || (editTargetPart.PartID != "" && (modifiedPart != nil || meta.CaptionMerged))) {
+			if editTargetPart.PartID != "" {
+				if !ok {
+					continue
 				}
-				filePart := mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file)
-				modifiedPart = bridgev2.MergeCaption(modifiedPart, filePart)
-				modifiedPart.DBMetadata = &slackid.MessageMetadata{
-					CaptionMerged: true,
-				}
-				captionMerged = true
+				editTargetPart = existingPart
 			}
+			if fileErrs[i] != nil {
+				if fileDeleteOnly {
+					return nil, fmt.Errorf("%w: failed to fetch Slack Connect file info: %w", bridgev2.ErrIgnoringRemoteEvent, fileErrs[i])
+				}
+				return nil, fmt.Errorf("failed to fetch Slack Connect file info: %w", fileErrs[i])
+			}
+			targetMeta := editTargetPart.Metadata.(*slackid.MessageMetadata)
+			if fileDeleteOnly && targetMeta.CaptionMerged {
+				mergedFileIntoTarget = true
+				captionMerged = true
+				continue
+			}
+			var filePart *bridgev2.ConvertedMessagePart
+			if fileNotices[i] != "" {
+				filePart = makeErrorMessage(partID, fileNotices[i])
+			} else {
+				filePart = mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file)
+			}
+			hadText := modifiedPart != nil
+			modifiedPart = bridgev2.MergeCaption(modifiedPart, filePart)
+			mergedFileIntoTarget = true
+			captionMerged = editTargetPart.PartID == "" || hadText
 		}
 	}
 	// TODO this doesn't handle edits to captions in msg.Attachments gifs properly
@@ -213,37 +265,51 @@ func (mc *MessageConverter) EditToMatrix(
 				modifiedPart.Content.GetRelatesTo().SetThread(threadRoot.MXID, threadRoot.MXID)
 			}
 		}
-		if editTargetPart.PartID != "" && !captionMerged {
-			if msg.Edited != nil {
-				modifiedPart.DBMetadata = &slackid.MessageMetadata{LastEditTS: msg.Edited.Timestamp}
-			}
-			addedParts = append(addedParts, modifiedPart)
-		} else {
-			editPart := modifiedPart.ToEditPart(editTargetPart)
-			if msg.Edited != nil {
-				meta.LastEditTS = msg.Edited.Timestamp
-			} else {
-				if editPart.TopLevelExtra == nil {
-					editPart.TopLevelExtra = make(map[string]any)
+		if editTargetPart.PartID != "" && !mergedFileIntoTarget {
+			if !fileDeleteOnly || slices.Contains(output.DeletedParts, editTargetPart) {
+				if msg.Edited != nil {
+					modifiedPart.DBMetadata = &slackid.MessageMetadata{LastEditTS: msg.Edited.Timestamp}
 				}
-				editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
+				addedParts = append(addedParts, modifiedPart)
 			}
-			output.ModifiedParts = append(output.ModifiedParts, editPart)
+		} else {
+			targetMeta := editTargetPart.Metadata.(*slackid.MessageMetadata)
+			captionChanged := !hasImageAttachment && targetMeta.CaptionMerged != captionMerged
+			if !fileDeleteOnly || captionChanged || editTargetPart.HasFakeMXID() {
+				editPart := modifiedPart.ToEditPart(editTargetPart)
+				if !hasImageAttachment {
+					targetMeta.CaptionMerged = captionMerged
+				}
+				if msg.Edited != nil {
+					targetMeta.LastEditTS = msg.Edited.Timestamp
+				} else {
+					if editPart.TopLevelExtra == nil {
+						editPart.TopLevelExtra = make(map[string]any)
+					}
+					editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
+				}
+				output.ModifiedParts = append(output.ModifiedParts, editPart)
+			}
 		}
-	} else if editTargetPart.PartID == "" && !meta.CaptionMerged && !editTargetPart.HasFakeMXID() {
+	} else if !mergedFileIntoTarget && editTargetPart.PartID == "" && !editTargetPart.HasFakeMXID() &&
+		(!fileDeleteOnly || meta.CaptionMerged) &&
+		(!meta.CaptionMerged || !hasImageAttachment) &&
+		!slices.ContainsFunc(fileErrs, func(err error) bool { return err != nil }) {
 		output.DeletedParts = append(output.DeletedParts, editTargetPart)
 	}
-	for _, part := range mc.imageBlocksToMatrix(ctx, portal, intent, msg.Blocks, existingMap) {
-		if msg.Username != "" {
-			part.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
-				ID:          msg.Username,
-				Displayname: msg.Username,
+	if !fileDeleteOnly {
+		for _, part := range mc.imageBlocksToMatrix(ctx, portal, intent, msg.Blocks, existingMap) {
+			if msg.Username != "" {
+				part.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+					ID:          msg.Username,
+					Displayname: msg.Username,
+				}
 			}
+			if msg.SubType == slack.MsgSubTypeThreadBroadcast {
+				part.Content.BeeperBroadcastOutsideThread = true
+			}
+			addedParts = append(addedParts, part)
 		}
-		if msg.SubType == slack.MsgSubTypeThreadBroadcast {
-			part.Content.BeeperBroadcastOutsideThread = true
-		}
-		addedParts = append(addedParts, part)
 	}
 	if len(addedParts) > 0 {
 		output.AddedParts = &bridgev2.ConvertedMessage{Parts: addedParts}
@@ -252,7 +318,115 @@ func (mc *MessageConverter) EditToMatrix(
 			output.AddedParts.ThreadRoot = ptr.Ptr(slackid.MakeMessageID(teamID, channelID, msg.ThreadTimestamp))
 		}
 	}
+	if fileDeleteOnly && len(output.ModifiedParts) == 0 && len(output.DeletedParts) == 0 && output.AddedParts == nil {
+		return nil, fmt.Errorf("%w: no message changes to bridge", bridgev2.ErrIgnoringRemoteEvent)
+	}
 	return output, nil
+}
+
+func sameEdited(a, b *slack.Edited) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func isDeletedFile(file *slack.File) bool {
+	return file.Mode == "tombstone" || file.FileAccess == "file_not_found"
+}
+
+func slackFileUnavailableMessage(file *slack.File) string {
+	if file.Mode == "hidden_by_limit" {
+		return "File is hidden by workspace history limit"
+	}
+	return slackConnectUnavailableMessage(file.FileAccess)
+}
+
+func slackConnectUnavailableMessage(code string) string {
+	switch code {
+	case "access_denied", "not_visible",
+		"canvas_disabled_file_team", "canvas_disabled_user_team", "canvas_globally_disabled",
+		"slack_connect_canvas_sharing_blocked", "slack_connect_lists_sharing_blocked", "slack_connect_lists_team_blocked",
+		"template_not_visible":
+		return "You don't have access to this file"
+	case "hidden_by_limit":
+		return "File is hidden by workspace history limit"
+	default:
+		return ""
+	}
+}
+
+func resolveSlackFile(ctx context.Context, client *slack.Client, file *slack.File) (*slack.File, string, error) {
+	if isDeletedFile(file) {
+		return nil, "", nil
+	}
+	if unavailable := slackFileUnavailableMessage(file); unavailable != "" {
+		return nil, unavailable, nil
+	}
+	if file.FileAccess != "check_file_info" {
+		return file, "", nil
+	}
+	connectFile, _, _, err := client.GetFileInfoContext(ctx, file.ID, 0, 0)
+	if err != nil {
+		var respErr slack.SlackErrorResponse
+		if errors.As(err, &respErr) {
+			switch respErr.Err {
+			case "file_deleted", "file_not_found":
+				zerolog.Ctx(ctx).Debug().Str("file_id", file.ID).Str("slack_error", respErr.Err).Msg("Slack Connect file was deleted")
+				return nil, "", nil
+			default:
+				if unavailable := slackConnectUnavailableMessage(respErr.Err); unavailable != "" {
+					zerolog.Ctx(ctx).Debug().Str("file_id", file.ID).Str("slack_error", respErr.Err).Msg("Slack Connect file is not accessible")
+					return nil, unavailable, nil
+				}
+			}
+		}
+		return nil, "", err
+	}
+	if isDeletedFile(connectFile) {
+		return nil, "", nil
+	}
+	if unavailable := slackFileUnavailableMessage(connectFile); unavailable != "" {
+		return nil, unavailable, nil
+	}
+	return connectFile, "", nil
+}
+
+func resolveMessageFiles(
+	ctx context.Context,
+	client *slack.Client,
+	msg *slack.Msg,
+	shouldResolve func(int, *slack.File) bool,
+) (*slack.Msg, []string, []error) {
+	if len(msg.Files) == 0 {
+		return msg, nil, nil
+	}
+	resolvedFiles := slices.Clone(msg.Files)
+	notices := make([]string, len(resolvedFiles))
+	errs := make([]error, len(resolvedFiles))
+	for i := range resolvedFiles {
+		file := &resolvedFiles[i]
+		if isDeletedFile(file) || isCanvas(file) {
+			continue
+		}
+		if shouldResolve != nil && !shouldResolve(i, file) {
+			continue
+		}
+		resolved, unavailableMsg, err := resolveSlackFile(ctx, client, file)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Str("file_id", file.ID).Msg("Failed to fetch slack connect file info")
+			errs[i] = err
+		} else if unavailableMsg != "" {
+			notices[i] = unavailableMsg
+		} else if resolved == nil {
+			file.Mode = "tombstone"
+		} else {
+			*file = *resolved
+		}
+	}
+	resolvedMsg := *msg
+	resolvedMsg.Files = resolvedFiles
+	return &resolvedMsg, notices, errs
 }
 
 func imageBlockPartIDs(blocks slack.Blocks) []networkid.PartID {
@@ -347,7 +521,7 @@ func (mc *MessageConverter) makeTextPart(ctx context.Context, msg *slack.Msg, po
 		}
 	}
 	for _, file := range msg.Files {
-		if renderedCanvases.Has(file.ID) || file.Mode == "tombstone" || !isCanvas(&file) {
+		if renderedCanvases.Has(file.ID) || isDeletedFile(&file) || !isCanvas(&file) {
 			continue
 		}
 		canvasHTML := fmt.Sprintf("<p>%s</p>", mc.renderCanvasLink(ctx, client, &file))
@@ -470,14 +644,6 @@ func downloadSlackFile(ctx context.Context, client *slack.Client, url string, de
 
 func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client, partID networkid.PartID, file *slack.File) *bridgev2.ConvertedMessagePart {
 	log := zerolog.Ctx(ctx).With().Str("file_id", file.ID).Logger()
-	if file.FileAccess == "check_file_info" {
-		connectFile, _, _, err := client.GetFileInfoContext(ctx, file.ID, 0, 0)
-		if err != nil || connectFile == nil {
-			log.Err(err).Str("file_id", file.ID).Msg("Failed to fetch slack connect file info")
-			return makeErrorMessage(partID, "Failed to fetch Slack Connect file")
-		}
-		file = connectFile
-	}
 	if file.Size > mc.MaxFileSize {
 		log.Debug().Int("file_size", file.Size).Msg("Dropping too large file")
 		return makeErrorMessage(partID, "Too large file (%d MB)", file.Size/1_000_000)
