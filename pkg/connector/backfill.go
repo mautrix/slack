@@ -146,15 +146,14 @@ func (s *SlackClient) wrapBackfillMessage(ctx context.Context, portal *bridgev2.
 		senderID = msg.Room.CreatedBy
 	}
 	sender := s.makeEventSender(senderID)
-	ghost, err := s.Main.br.GetGhostByID(ctx, sender.Sender)
-	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Msg("Failed to get ghost")
-	}
-	var intent bridgev2.MatrixAPI
-	if ghost == nil {
-		intent = portal.Bridge.Bot
-	} else {
-		intent = ghost.Intent
+	var intent bridgev2.MatrixAPI = portal.Bridge.Bot
+	if sender.Sender != "" {
+		ghost, err := s.Main.br.GetGhostByID(ctx, sender.Sender)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to get ghost")
+		} else if ghost != nil {
+			intent = ghost.Intent
+		}
 	}
 	_, channelID := slackid.ParsePortalID(portal.ID)
 	out := &bridgev2.BackfillMessage{
