@@ -79,9 +79,18 @@ func (mc *MessageConverter) ToMatrix(
 			continue
 		}
 		partID := slackid.MakePartID(slackid.PartTypeFile, i, file.ID)
-		if part := mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file); part != nil {
-			output.Parts = append(output.Parts, part)
+		fromCheckFileInfo := file.FileAccess == "check_file_info"
+		resolved, err := resolveSlackConnectFile(ctx, client, &file)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Str("file_id", file.ID).Msg("Failed to fetch slack connect file info")
+			output.Parts = append(output.Parts, makeErrorMessage(partID, "Failed to fetch Slack Connect file"))
+			continue
 		}
+		if isUnavailableFile(resolved) {
+			logUnavailableFile(zerolog.Ctx(ctx), resolved, fromCheckFileInfo)
+			continue
+		}
+		output.Parts = append(output.Parts, mc.slackFileToMatrix(ctx, portal, intent, client, partID, resolved, fromCheckFileInfo))
 	}
 	for i, att := range msg.Attachments {
 		if !isImageAttachment(&att) {
@@ -171,6 +180,7 @@ func (mc *MessageConverter) EditToMatrix(
 	modifiedPart := mc.makeTextPart(ctx, msg, portal, intent, client)
 	var addedParts []*bridgev2.ConvertedMessagePart
 	captionMerged := false
+	unavailableFileSkipped := false
 	for i, file := range msg.Files {
 		if isCanvas(&file) || renderedCanvases.Has(file.ID) {
 			continue
@@ -183,6 +193,7 @@ func (mc *MessageConverter) EditToMatrix(
 			}
 		} else if isUnavailableFile(&file) {
 			logUnavailableFile(zerolog.Ctx(ctx), &file, false)
+			unavailableFileSkipped = true
 		} else {
 			// For edits where there's either only one media part, or there was no text part,
 			// we'll need to fetch the first media part to merge it in
@@ -190,9 +201,27 @@ func (mc *MessageConverter) EditToMatrix(
 				if (editTargetPart.PartID != "") != ok {
 					continue
 				}
-				filePart := mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file)
-				if filePart == nil || filePart.Content.MsgType == event.MsgText {
+				fromCheckFileInfo := file.FileAccess == "check_file_info"
+				resolved, err := resolveSlackConnectFile(ctx, client, &file)
+				var filePart *bridgev2.ConvertedMessagePart
+				if err != nil {
+					zerolog.Ctx(ctx).Err(err).Str("file_id", file.ID).Msg("Failed to fetch slack connect file info")
+					filePart = makeErrorMessage(partID, "Failed to fetch Slack Connect file")
+				} else if isDeletedFile(resolved) {
+					logUnavailableFile(zerolog.Ctx(ctx), resolved, fromCheckFileInfo)
+					if ok {
+						output.DeletedParts = append(output.DeletedParts, existingPart)
+					}
 					continue
+				} else if isUnavailableFile(resolved) {
+					logUnavailableFile(zerolog.Ctx(ctx), resolved, fromCheckFileInfo)
+					unavailableFileSkipped = true
+					continue
+				} else {
+					filePart = mc.slackFileToMatrix(ctx, portal, intent, client, partID, resolved, fromCheckFileInfo)
+					if filePart.Content.MsgType == event.MsgText {
+						continue
+					}
 				}
 				if editTargetPart.PartID != "" {
 					editTargetPart = existingPart
@@ -207,39 +236,43 @@ func (mc *MessageConverter) EditToMatrix(
 	}
 	// TODO this doesn't handle edits to captions in msg.Attachments gifs properly
 	if modifiedPart != nil {
-		if msg.Username != "" {
-			modifiedPart.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
-				ID:          msg.Username,
-				Displayname: msg.Username,
-			}
-		}
-		if msg.SubType == slack.MsgSubTypeThreadBroadcast {
-			modifiedPart.Content.BeeperBroadcastOutsideThread = true
-		}
-		if editTargetPart.HasFakeMXID() && editTargetPart.ThreadRoot != "" {
-			threadRoot, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, editTargetPart.ThreadRoot)
-			if err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to get thread root for first content of empty message")
-			} else if threadRoot != nil && !threadRoot.HasFakeMXID() {
-				modifiedPart.Content.GetRelatesTo().SetThread(threadRoot.MXID, threadRoot.MXID)
-			}
-		}
-		if editTargetPart.PartID != "" && !captionMerged {
-			if msg.Edited != nil {
-				modifiedPart.DBMetadata = &slackid.MessageMetadata{LastEditTS: msg.Edited.Timestamp}
-			}
-			addedParts = append(addedParts, modifiedPart)
+		if editTargetPart.PartID == "" && meta.CaptionMerged && !captionMerged && unavailableFileSkipped {
+			zerolog.Ctx(ctx).Debug().Msg("Skipping text-only edit of caption-merged message with unavailable file")
 		} else {
-			editPart := modifiedPart.ToEditPart(editTargetPart)
-			if msg.Edited != nil {
-				meta.LastEditTS = msg.Edited.Timestamp
-			} else {
-				if editPart.TopLevelExtra == nil {
-					editPart.TopLevelExtra = make(map[string]any)
+			if msg.Username != "" {
+				modifiedPart.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+					ID:          msg.Username,
+					Displayname: msg.Username,
 				}
-				editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
 			}
-			output.ModifiedParts = append(output.ModifiedParts, editPart)
+			if msg.SubType == slack.MsgSubTypeThreadBroadcast {
+				modifiedPart.Content.BeeperBroadcastOutsideThread = true
+			}
+			if editTargetPart.HasFakeMXID() && editTargetPart.ThreadRoot != "" {
+				threadRoot, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, editTargetPart.ThreadRoot)
+				if err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to get thread root for first content of empty message")
+				} else if threadRoot != nil && !threadRoot.HasFakeMXID() {
+					modifiedPart.Content.GetRelatesTo().SetThread(threadRoot.MXID, threadRoot.MXID)
+				}
+			}
+			if editTargetPart.PartID != "" && !captionMerged {
+				if msg.Edited != nil {
+					modifiedPart.DBMetadata = &slackid.MessageMetadata{LastEditTS: msg.Edited.Timestamp}
+				}
+				addedParts = append(addedParts, modifiedPart)
+			} else {
+				editPart := modifiedPart.ToEditPart(editTargetPart)
+				if msg.Edited != nil {
+					meta.LastEditTS = msg.Edited.Timestamp
+				} else {
+					if editPart.TopLevelExtra == nil {
+						editPart.TopLevelExtra = make(map[string]any)
+					}
+					editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
+				}
+				output.ModifiedParts = append(output.ModifiedParts, editPart)
+			}
 		}
 	} else if editTargetPart.PartID == "" && !meta.CaptionMerged && !editTargetPart.HasFakeMXID() {
 		output.DeletedParts = append(output.DeletedParts, editTargetPart)
@@ -262,6 +295,9 @@ func (mc *MessageConverter) EditToMatrix(
 			teamID, channelID := slackid.ParsePortalID(portal.ID)
 			output.AddedParts.ThreadRoot = ptr.Ptr(slackid.MakeMessageID(teamID, channelID, msg.ThreadTimestamp))
 		}
+	}
+	if len(output.ModifiedParts) == 0 && len(output.DeletedParts) == 0 && output.AddedParts == nil && unavailableFileSkipped {
+		return nil, fmt.Errorf("%w: caption-merged file is unavailable", bridgev2.ErrIgnoringRemoteEvent)
 	}
 	return output, nil
 }
@@ -445,16 +481,6 @@ func isUnavailableFileCode(code string) bool {
 	return false
 }
 
-func isDeletedFileErr(err error) bool {
-	var slackErr slack.SlackErrorResponse
-	return errors.As(err, &slackErr) && isDeletedFileCode(slackErr.Err)
-}
-
-func isUnavailableFileErr(err error) bool {
-	var slackErr slack.SlackErrorResponse
-	return errors.As(err, &slackErr) && isUnavailableFileCode(slackErr.Err)
-}
-
 func logUnavailableFile(log *zerolog.Logger, file *slack.File, fromCheckFileInfo bool) {
 	log.Debug().
 		Str("file_id", file.ID).
@@ -477,7 +503,8 @@ func (mc *MessageConverter) renderCanvasLink(ctx context.Context, client *slack.
 	if (title == "" || permalink == "") && !isUnavailableFile(file) {
 		info, _, _, err := client.GetFileInfoContext(ctx, file.ID, 0, 0)
 		if err != nil {
-			if isUnavailableFileErr(err) || isDeletedFileErr(err) {
+			var slackErr slack.SlackErrorResponse
+			if errors.As(err, &slackErr) && (isDeletedFileCode(slackErr.Err) || isUnavailableFileCode(slackErr.Err)) {
 				zerolog.Ctx(ctx).Debug().Err(err).Str("file_id", file.ID).Msg("Canvas is unavailable")
 			} else {
 				zerolog.Ctx(ctx).Err(err).Str("file_id", file.ID).Msg("Failed to fetch canvas info")
@@ -551,25 +578,23 @@ func downloadSlackFile(ctx context.Context, client *slack.Client, url string, de
 	return err
 }
 
-func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client, partID networkid.PartID, file *slack.File) *bridgev2.ConvertedMessagePart {
-	log := zerolog.Ctx(ctx).With().Str("file_id", file.ID).Logger()
-	fromCheckFileInfo := file.FileAccess == "check_file_info"
-	if fromCheckFileInfo {
-		connectFile, _, _, err := client.GetFileInfoContext(ctx, file.ID, 0, 0)
-		if err != nil {
-			if isUnavailableFileErr(err) {
-				log.Debug().Err(err).Msg("Skipping unavailable Slack Connect file")
-				return nil
-			}
-			log.Err(err).Msg("Failed to fetch slack connect file info")
-			return makeErrorMessage(partID, "Failed to fetch Slack Connect file")
+func resolveSlackConnectFile(ctx context.Context, client *slack.Client, file *slack.File) (*slack.File, error) {
+	if file.FileAccess != "check_file_info" {
+		return file, nil
+	}
+	connectFile, _, _, err := client.GetFileInfoContext(ctx, file.ID, 0, 0)
+	if err != nil {
+		var slackErr slack.SlackErrorResponse
+		if errors.As(err, &slackErr) && (isDeletedFileCode(slackErr.Err) || isUnavailableFileCode(slackErr.Err)) {
+			return &slack.File{ID: file.ID, FileAccess: slackErr.Err}, nil
 		}
-		file = connectFile
+		return nil, err
 	}
-	if isUnavailableFile(file) {
-		logUnavailableFile(zerolog.Ctx(ctx), file, fromCheckFileInfo)
-		return nil
-	}
+	return connectFile, nil
+}
+
+func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client, partID networkid.PartID, file *slack.File, fromCheckFileInfo bool) *bridgev2.ConvertedMessagePart {
+	log := zerolog.Ctx(ctx).With().Str("file_id", file.ID).Logger()
 	if isCanvas(file) {
 		content := format.HTMLToContent(fmt.Sprintf("<p>%s</p>", mc.renderCanvasLink(ctx, client, file)))
 		content.Mentions = &event.Mentions{}
