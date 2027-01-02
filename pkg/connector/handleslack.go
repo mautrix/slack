@@ -297,6 +297,12 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 				sender = evt.SubMessage.BotID
 			}
 		}
+		if sender == "" && evt.PreviousMessage != nil {
+			sender = evt.PreviousMessage.User
+			if sender == "" {
+				sender = evt.PreviousMessage.BotID
+			}
+		}
 		if evt.Room != nil && evt.Room.CreatedBy != "" {
 			sender = evt.Room.CreatedBy
 		}
@@ -611,6 +617,8 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 	if isTombstoneChange(evt) {
 		// The tombstone is sent as Slackbot, but it replaces the original author's message.
 		meta.Sender = bridgev2.EventSender{ForceEditOrigSender: true}
+	} else if isBotMessageChange(evt) {
+		meta.Sender.ForceEditOrigSender = true
 	}
 	if meta.Type == bridgev2.RemoteEventMessageRemove {
 		return &simplevent.MessageRemove{
@@ -764,6 +772,10 @@ func (s *SlackClient) wrapChannelUpdateResync(meta simplevent.EventMeta) *simple
 // tombstone via message_changed instead of sending message_deleted.
 func isTombstoneChange(evt *slack.MessageEvent) bool {
 	return evt.SubType == slack.MsgSubTypeMessageChanged && evt.SubMessage != nil && evt.SubMessage.SubType == "tombstone"
+}
+
+func isBotMessageChange(evt *slack.MessageEvent) bool {
+	return evt.SubType == slack.MsgSubTypeMessageChanged && evt.SubMessage != nil && evt.SubMessage.SubType == slack.MsgSubTypeBotMessage
 }
 
 func getMessageEventType(msg *slack.Msg) bridgev2.RemoteEventType {
