@@ -76,7 +76,15 @@ func (mc *MessageConverter) ToMatrix(
 			continue
 		}
 		partID := slackid.MakePartID(slackid.PartTypeFile, i, file.ID)
-		output.Parts = append(output.Parts, mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file))
+		resolved, err := resolveSlackConnectFile(ctx, client, &file)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Str("file_id", file.ID).Msg("Failed to fetch slack connect file info")
+			output.Parts = append(output.Parts, makeErrorMessage(partID, "Failed to fetch Slack Connect file"))
+			continue
+		} else if resolved.Mode == "tombstone" {
+			continue
+		}
+		output.Parts = append(output.Parts, mc.slackFileToMatrix(ctx, portal, intent, client, partID, resolved))
 	}
 	for i, att := range msg.Attachments {
 		if !isImageAttachment(&att) {
@@ -171,27 +179,43 @@ func (mc *MessageConverter) EditToMatrix(
 		}
 		partID := slackid.MakePartID(slackid.PartTypeFile, i, file.ID)
 		existingPart, ok := existingMap[partID]
-		if file.Mode == "tombstone" {
+		needsMerge := !captionMerged && modifiedPart != nil && ((editTargetPart.PartID == "" && len(msg.Files) == 1) || (editTargetPart.PartID != "" && ok))
+		resolved := &file
+		if resolved.Mode != "tombstone" && resolved.FileAccess == "check_file_info" && (ok || needsMerge) {
+			var err error
+			resolved, err = resolveSlackConnectFile(ctx, client, resolved)
+			if err != nil {
+				zerolog.Ctx(ctx).Err(err).Str("file_id", file.ID).Msg("Failed to fetch slack connect file info")
+				if needsMerge {
+					if editTargetPart.PartID != "" {
+						editTargetPart = existingPart
+					}
+					filePart := makeErrorMessage(partID, "Failed to fetch Slack Connect file")
+					modifiedPart = bridgev2.MergeCaption(modifiedPart, filePart)
+					modifiedPart.DBMetadata = &slackid.MessageMetadata{
+						CaptionMerged: true,
+					}
+					captionMerged = true
+				}
+				continue
+			}
+		}
+		if resolved.Mode == "tombstone" {
 			if ok {
 				output.DeletedParts = append(output.DeletedParts, existingPart)
 			}
-		} else {
+		} else if needsMerge {
 			// For edits where there's either only one media part, or there was no text part,
 			// we'll need to fetch the first media part to merge it in
-			if !captionMerged && modifiedPart != nil && (len(msg.Files) == 1 || editTargetPart.PartID != "") {
-				if editTargetPart.PartID != "" {
-					if !ok {
-						continue
-					}
-					editTargetPart = existingPart
-				}
-				filePart := mc.slackFileToMatrix(ctx, portal, intent, client, partID, &file)
-				modifiedPart = bridgev2.MergeCaption(modifiedPart, filePart)
-				modifiedPart.DBMetadata = &slackid.MessageMetadata{
-					CaptionMerged: true,
-				}
-				captionMerged = true
+			if editTargetPart.PartID != "" {
+				editTargetPart = existingPart
 			}
+			filePart := mc.slackFileToMatrix(ctx, portal, intent, client, partID, resolved)
+			modifiedPart = bridgev2.MergeCaption(modifiedPart, filePart)
+			modifiedPart.DBMetadata = &slackid.MessageMetadata{
+				CaptionMerged: true,
+			}
+			captionMerged = true
 		}
 	}
 	// TODO this doesn't handle edits to captions in msg.Attachments gifs properly
@@ -468,16 +492,26 @@ func downloadSlackFile(ctx context.Context, client *slack.Client, url string, de
 	return err
 }
 
+func resolveSlackConnectFile(ctx context.Context, client *slack.Client, file *slack.File) (*slack.File, error) {
+	if file.FileAccess != "check_file_info" {
+		return file, nil
+	}
+	connectFile, _, _, err := client.GetFileInfoContext(ctx, file.ID, 0, 0)
+	if err != nil {
+		var slackErr slack.SlackErrorResponse
+		if errors.As(err, &slackErr) && (slackErr.Err == "file_deleted" || slackErr.Err == "file_not_found") {
+			zerolog.Ctx(ctx).Debug().Err(err).Str("file_id", file.ID).Msg("Slack Connect file is no longer available")
+			return &slack.File{ID: file.ID, Mode: "tombstone"}, nil
+		}
+		return nil, err
+	} else if connectFile == nil {
+		return nil, errors.New("empty file info response")
+	}
+	return connectFile, nil
+}
+
 func (mc *MessageConverter) slackFileToMatrix(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, client *slack.Client, partID networkid.PartID, file *slack.File) *bridgev2.ConvertedMessagePart {
 	log := zerolog.Ctx(ctx).With().Str("file_id", file.ID).Logger()
-	if file.FileAccess == "check_file_info" {
-		connectFile, _, _, err := client.GetFileInfoContext(ctx, file.ID, 0, 0)
-		if err != nil || connectFile == nil {
-			log.Err(err).Str("file_id", file.ID).Msg("Failed to fetch slack connect file info")
-			return makeErrorMessage(partID, "Failed to fetch Slack Connect file")
-		}
-		file = connectFile
-	}
 	if file.Size > mc.MaxFileSize {
 		log.Debug().Int("file_size", file.Size).Msg("Dropping too large file")
 		return makeErrorMessage(partID, "Too large file (%d MB)", file.Size/1_000_000)
