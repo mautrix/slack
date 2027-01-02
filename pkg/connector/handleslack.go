@@ -293,13 +293,13 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
 		}
 		if sender == "" && evt.SubMessage != nil {
 			sender = evt.SubMessage.User
+			if sender == "" && isBotMessageChange(evt) && evt.PreviousMessage != nil {
+				sender = evt.PreviousMessage.User
+			}
 			if sender == "" {
 				sender = evt.SubMessage.BotID
 			}
-		}
-		if sender == "" && evt.PreviousMessage != nil {
-			sender = evt.PreviousMessage.User
-			if sender == "" {
+			if sender == "" && isBotMessageChange(evt) && evt.PreviousMessage != nil {
 				sender = evt.PreviousMessage.BotID
 			}
 		}
@@ -617,8 +617,6 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 	if isTombstoneChange(evt) {
 		// The tombstone is sent as Slackbot, but it replaces the original author's message.
 		meta.Sender = bridgev2.EventSender{ForceEditOrigSender: true}
-	} else if isBotMessageChange(evt) {
-		meta.Sender.ForceEditOrigSender = true
 	}
 	if meta.Type == bridgev2.RemoteEventMessageRemove {
 		return &simplevent.MessageRemove{
@@ -640,6 +638,18 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 		msg.TargetMessage = msg.ID
 		if evt.SubMessage != nil && evt.SubMessage.Timestamp != "" {
 			msg.TargetMessage = slackid.MakeMessageID(s.TeamID, evt.Channel, evt.SubMessage.Timestamp)
+		}
+	}
+	if isBotMessageChange(evt) {
+		msg.Sender.ForceEditOrigSender = true
+		prevPreHandle := msg.PreHandleFunc
+		msg.PreHandleFunc = func(ctx context.Context, portal *bridgev2.Portal) {
+			if prevPreHandle != nil {
+				prevPreHandle(ctx, portal)
+			}
+			if existing, err := s.Main.br.DB.Message.GetFirstPartByID(ctx, portal.Receiver, msg.TargetMessage); err == nil && existing != nil {
+				msg.Sender.Sender = existing.SenderID
+			}
 		}
 	}
 	return msg
