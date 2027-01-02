@@ -608,10 +608,6 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 	case slack.MsgSubTypeChannelArchive, slack.MsgSubTypeGroupArchive:
 		meta.PostHandleFunc = s.resyncChatInfo
 	}
-	if isTombstoneChange(evt) {
-		// The tombstone is sent as Slackbot, but it replaces the original author's message.
-		meta.Sender = bridgev2.EventSender{ForceEditOrigSender: true}
-	}
 	if meta.Type == bridgev2.RemoteEventMessageRemove {
 		return &simplevent.MessageRemove{
 			EventMeta:     meta,
@@ -629,6 +625,7 @@ func (s *SlackClient) wrapMessage(meta simplevent.EventMeta, evt *slack.MessageE
 		msg.TransactionID = networkid.TransactionID(fmt.Sprintf("%s:%s", evt.User, evt.Files[0].ID))
 	}
 	if meta.Type == bridgev2.RemoteEventEdit {
+		msg.Sender.ForceEditOrigSender = true
 		msg.TargetMessage = msg.ID
 		if evt.SubMessage != nil && evt.SubMessage.Timestamp != "" {
 			msg.TargetMessage = slackid.MakeMessageID(s.TeamID, evt.Channel, evt.SubMessage.Timestamp)
